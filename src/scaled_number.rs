@@ -15,7 +15,7 @@ impl Display for DynamicDecimals {
         let prec = if abs == 0.0 {
             self.1
         } else {
-            self.1 - abs.log10().floor().max(0.0) as usize
+            self.1.saturating_sub(abs.log10().floor().max(0.0) as usize)
         };
 
         if f.sign_plus() {
@@ -69,7 +69,9 @@ impl ScaledNumberExt for f64 {
         let sign = self.signum();
         self = self.abs();
 
-        let exp = ((self.log10() / 3.0).floor() * 3.0) as i32;
+        // values beyond pico..giga (like float rounding leftovers of 1e-17) use the nearest scale
+        let exp = (((self.log10() / 3.0).floor() * 3.0) as i32)
+            .clamp(SiScale::Pico as i32, SiScale::Giga as i32);
         self *= 10.0f64.powi(-exp);
         (
             self * sign,
@@ -159,5 +161,20 @@ impl Display for SiScale {
         };
 
         f.write_char(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_values_outside_the_si_scales_without_panicking() {
+        assert_eq!(ScaledNumber(1.5e-3).to_string(), "1.500m");
+        assert_eq!(ScaledNumber(5.5e-17).to_string(), "0.000p");
+        assert_eq!(ScaledNumber(-2e15).to_string(), "-2000000G");
+        for odd in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let _ = ScaledNumber(odd).to_string();
+        }
     }
 }

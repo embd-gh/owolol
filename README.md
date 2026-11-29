@@ -60,10 +60,19 @@ Windows: the device needs the WinUSB driver, e.g. via [Zadig](https://zadig.akeo
 
 Note: DMM readout/control support is technically possible, but currently not implemented.
 
+## Knobs
+
+The side panel has knobs for the scales, positions and the trigger level. Turn one by scrolling the
+mouse wheel over it or by dragging it up/down. For the position knobs, `Ctrl` gives finer and
+`Shift` coarser steps. The boxes below the knobs still allow picking or typing an exact value.
+
+No oscilloscope at hand? `cargo run -p owowon-gui -- --demo` (or the "Demo" button on the device
+selection screen) shows simulated signals.
+
 ## Keyboard Shortcuts
 
 - Toggle measurements: `M`
-- Horizontal zoom in/out (time base): `PageUp`/`PageDown` or mouse wheel up/down
+- Horizontal zoom in/out (time base): `PageUp`/`PageDown` or mouse wheel up/down over the waveform
   - with `Ctrl`: vertical zoom in/out (voltage scale). This affects Ch1 (or Ch2 if Ch1 is
     disabled). Press `Alt` to force `Ch2` (if enabled).
   - with `Alt`: move trigger level up/down

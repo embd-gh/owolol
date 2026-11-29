@@ -1,9 +1,9 @@
 use super::{
     analysis::{raw_samples, WEIRD_OFFSET},
-    OscilloscopeUiState, OwowonApp,
+    OscilloscopeUiState, OwowonApp, CH1_COLOR, CH2_COLOR,
 };
 use egui::{Color32, Ui, Vec2};
-use egui_plot::{GridInput, GridMark, HLine, Line, LineStyle, Plot, PlotPoints, VLine};
+use egui_plot::{GridInput, GridMark, HLine, Line, LineStyle, Plot, PlotBounds, PlotPoints, VLine};
 use owowon::{
     consts::GRID_DIV_SIZE,
     data::{
@@ -13,7 +13,8 @@ use owowon::{
 };
 use std::ops::Deref;
 
-pub(crate) fn ui(app: &OwowonApp, ui: &mut Ui) {
+/// Returns whether the pointer is over the waveform plot.
+pub(crate) fn ui(app: &OwowonApp, ui: &mut Ui) -> bool {
     let OscilloscopeUiState {
         head,
         ch1_data,
@@ -33,7 +34,7 @@ pub(crate) fn ui(app: &OwowonApp, ui: &mut Ui) {
     let head = *head;
     let show_fft = app.persistent_state.show_fft;
     let height = ui.available_height();
-    Plot::new("osc")
+    let hovered = Plot::new("osc")
         .height(if show_fft { height / 2.0 } else { height })
         .include_y(-128.25)
         .include_y(127.25)
@@ -68,10 +69,10 @@ pub(crate) fn ui(app: &OwowonApp, ui: &mut Ui) {
         })
         .show(ui, |plot_ui| {
             if let Some(line) = line1 {
-                plot_ui.line(Line::new(line).name("CH1").color(Color32::YELLOW));
+                plot_ui.line(Line::new(line).name("CH1").color(CH1_COLOR));
             }
             if let Some(line) = line2 {
-                plot_ui.line(Line::new(line).name("CH2").color(Color32::LIGHT_BLUE));
+                plot_ui.line(Line::new(line).name("CH2").color(CH2_COLOR));
             }
 
             let trigger_channel = head.channel(head.trigger.items.channel);
@@ -93,11 +94,15 @@ pub(crate) fn ui(app: &OwowonApp, ui: &mut Ui) {
                     .color(Color32::from_rgb(160, 80, 80))
                     .style(LineStyle::Solid),
             );
-        });
+        })
+        .response
+        .hovered();
 
     if show_fft {
         fft_ui(app, ui);
     }
+
+    hovered
 }
 
 fn prep_channel_data(data: &[u8]) -> PlotPoints {
@@ -110,22 +115,39 @@ fn prep_channel_data(data: &[u8]) -> PlotPoints {
     )
 }
 
+const FFT_MIN_DBV: f64 = -120.0;
+const FFT_MAX_DBV: f64 = 40.0;
+
 fn fft_ui(app: &OwowonApp, ui: &mut Ui) {
+    let spectra = app.osc_ui_state.spectra.each_ref().map(|s| s.points());
+    let max_hz = spectra
+        .iter()
+        .filter_map(|points| points.last())
+        .fold(1.0, |max, point| point[0].max(max));
+
     Plot::new("fft")
-        .include_y(-80.0)
-        .include_y(20.0)
         .allow_scroll(false)
+        .allow_zoom(false)
+        .allow_drag(false)
+        .allow_boxed_zoom(false)
+        .allow_double_click_reset(false)
         .x_axis_formatter(|x, _, _| Frequency(x.value).to_string())
         .y_axis_formatter(|y, _, _| format!("{} dBV", y.value))
         .label_formatter(|name, point| {
             format!("{name}\n{}\n{:.1} dBV", Frequency(point.x), point.y)
         })
         .show(ui, |plot_ui| {
-            for (name, color, spectrum) in [
-                ("CH1", Color32::YELLOW, &app.osc_ui_state.spectra[0]),
-                ("CH2", Color32::LIGHT_BLUE, &app.osc_ui_state.spectra[1]),
-            ] {
-                let points = spectrum.points();
+            // fixed axes: fitting them to the data every frame makes the whole plot bounce
+            plot_ui.set_plot_bounds(PlotBounds::from_min_max(
+                [0.0, FFT_MIN_DBV],
+                [max_hz, FFT_MAX_DBV],
+            ));
+
+            for (name, color, points) in [("CH1", CH1_COLOR), ("CH2", CH2_COLOR)]
+                .into_iter()
+                .zip(spectra)
+                .map(|((name, color), points)| (name, color, points))
+            {
                 if !points.is_empty() {
                     plot_ui.line(Line::new(PlotPoints::from(points)).name(name).color(color));
                 }

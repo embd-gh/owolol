@@ -3,6 +3,7 @@
 
 mod app;
 mod device_run;
+mod knob;
 mod optional_sender;
 mod selectable_label_full_width;
 

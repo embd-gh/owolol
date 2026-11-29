@@ -12,7 +12,7 @@ use crate::{
 };
 use egui::{
     vec2, Align, Color32, Context, Direction, FontFamily, FontId, Label, Layout, RichText,
-    ScrollArea, TextStyle, Ui,
+    Rounding, ScrollArea, Stroke, TextStyle, Ui,
 };
 use owowon::{
     data::{
@@ -31,6 +31,58 @@ mod plot;
 mod shortcuts;
 mod side_panel;
 mod utils;
+
+pub(crate) const CH1_COLOR: Color32 = Color32::from_rgb(255, 214, 10);
+pub(crate) const CH2_COLOR: Color32 = Color32::from_rgb(90, 200, 250);
+
+fn apply_theme(ctx: &Context) {
+    let mut style = (*ctx.style()).clone();
+    style.text_styles = [
+        (
+            TextStyle::Small,
+            FontId::new(11.0, FontFamily::Proportional),
+        ),
+        (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
+        (
+            TextStyle::Heading,
+            FontId::new(22.0, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Button,
+            FontId::new(14.0, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Monospace,
+            FontId::new(14.0, FontFamily::Monospace),
+        ),
+    ]
+    .into();
+    style.spacing.item_spacing = vec2(6.0, 6.0);
+    style.spacing.button_padding = vec2(8.0, 4.0);
+
+    let visuals = &mut style.visuals;
+    *visuals = egui::Visuals::dark();
+    visuals.panel_fill = Color32::from_gray(20);
+    visuals.window_fill = Color32::from_gray(26);
+    // background of the plots and text boxes
+    visuals.extreme_bg_color = Color32::from_gray(8);
+    visuals.selection.bg_fill = Color32::from_rgb(38, 92, 150);
+    visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(190, 220, 255));
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_gray(46);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_gray(64);
+    let widgets = &mut visuals.widgets;
+    for widget in [
+        &mut widgets.noninteractive,
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+        &mut widgets.open,
+    ] {
+        widget.rounding = Rounding::same(6.0);
+    }
+
+    ctx.set_style(style);
+}
 
 #[derive(Default)]
 pub struct OscilloscopeUiState {
@@ -76,6 +128,8 @@ pub struct OwowonApp {
     last_device_error: Option<String>,
     /// result of the last CSV export, shown in the top bar
     last_export: Option<String>,
+    /// the mouse wheel only zooms while the pointer is over the waveform
+    plot_hovered: bool,
     device_run: DeviceRunState,
 
     awg_state: AwgState,
@@ -84,31 +138,7 @@ pub struct OwowonApp {
 impl OwowonApp {
     /// Called once before the first frame.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        let mut style: egui::Style = (*cc.egui_ctx.style()).clone();
-        style.text_styles = [
-            (
-                TextStyle::Small,
-                FontId::new(12.0, FontFamily::Proportional),
-            ),
-            (TextStyle::Body, FontId::new(16.0, FontFamily::Proportional)),
-            (
-                TextStyle::Heading,
-                FontId::new(26.0, FontFamily::Proportional),
-            ),
-            (
-                TextStyle::Button,
-                FontId::new(20.0, FontFamily::Proportional),
-            ),
-            (
-                TextStyle::Monospace,
-                FontId::new(18.0, FontFamily::Monospace),
-            ),
-        ]
-        .into();
-
-        style.spacing.item_spacing = vec2(8.0, 6.0);
-        cc.egui_ctx.set_style(style);
+        apply_theme(&cc.egui_ctx);
 
         // Load previous app state (if any).
         // Note that you must enable the `persistence` feature for this to work.
@@ -124,7 +154,9 @@ impl OwowonApp {
 
         let mut app = app;
 
-        if let Some(selected_device_id) = app.persistent_state.selected_device.clone() {
+        if std::env::args().any(|arg| arg == "--demo") {
+            app.device_run = DeviceRunState::Running(DeviceRun::demo(&cc.egui_ctx));
+        } else if let Some(selected_device_id) = app.persistent_state.selected_device.clone() {
             app.try_select_device(&selected_device_id, &cc.egui_ctx);
         }
 
@@ -145,7 +177,8 @@ impl eframe::App for OwowonApp {
 
         egui::SidePanel::right("side_panel")
             .resizable(true)
-            .min_width(280.0)
+            .min_width(290.0)
+            .default_width(300.0)
             .show(ctx, |ui| {
                 ui.set_enabled(self.device_run.is_running());
                 ScrollArea::vertical().show(ui, |ui| side_panel::ui(self, ui, &command_tx));
@@ -193,14 +226,23 @@ impl eframe::App for OwowonApp {
                     }
                 });
 
+                if ui
+                    .button("Demo")
+                    .on_hover_text("Try the program with simulated signals instead of a device")
+                    .clicked()
+                {
+                    self.last_device_error = None;
+                    self.device_run = DeviceRunState::Running(DeviceRun::demo(ctx));
+                }
                 if ui.button("Quit").clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
 
+                self.plot_hovered = false;
                 return;
             }
 
-            plot::ui(self, ui)
+            self.plot_hovered = plot::ui(self, ui);
         });
 
         if self.device_run.is_running() && !ctx.wants_keyboard_input() {
@@ -228,7 +270,14 @@ impl OwowonApp {
         cmd: &OptionalSender<OscilloscopeRunCommand>,
     ) {
         let head = &self.osc_ui_state.head;
+        let plot_hovered = self.plot_hovered;
         ctx.input_mut(|input| {
+            let scroll = if plot_hovered {
+                input.raw_scroll_delta.y
+            } else {
+                0.0
+            };
+
             if input.consume_shortcut(&TOGGLE_MEASUREMENT) {
                 cmd.toggle_measurements(&self.osc_ui_state);
             }
@@ -254,11 +303,11 @@ impl OwowonApp {
                 }
             };
 
-            if input.key_pressed(ZOOM_IN) || input.raw_scroll_delta.y > 0.0 {
+            if input.key_pressed(ZOOM_IN) || scroll > 0.0 {
                 if input.modifiers.command {
                     try_zoom_out_vertical();
                 } else if input.modifiers.alt {
-                    cmd.set_trigger_level(calc_new_trigger_level(head, input.modifiers, true))
+                    cmd.set_trigger_level(calc_new_trigger_level(head, input.modifiers, 1))
                 } else if let (_, _, Some(smaller), _) = selected_time_base(head) {
                     cmd.set_time_scale(smaller);
                 }
@@ -268,11 +317,11 @@ impl OwowonApp {
                 try_zoom_out_vertical();
             }
 
-            if input.key_pressed(ZOOM_OUT) || input.raw_scroll_delta.y < 0.0 {
+            if input.key_pressed(ZOOM_OUT) || scroll < 0.0 {
                 if input.modifiers.command {
                     try_zoom_in_vertical();
                 } else if input.modifiers.alt {
-                    cmd.set_trigger_level(calc_new_trigger_level(head, input.modifiers, false))
+                    cmd.set_trigger_level(calc_new_trigger_level(head, input.modifiers, -1))
                 } else if let (_, _, _, Some(larger)) = selected_time_base(head) {
                     cmd.set_time_scale(larger);
                 }
@@ -283,22 +332,22 @@ impl OwowonApp {
             }
 
             if input.key_pressed(HORIZONTAL_OFFSET_LEFT) {
-                cmd.set_horizontal_offset(calc_new_horizontal_offset(head, input.modifiers, true))
+                cmd.set_horizontal_offset(calc_new_horizontal_offset(head, input.modifiers, 1))
             }
             if input.key_pressed(HORIZONTAL_OFFSET_RIGHT) {
-                cmd.set_horizontal_offset(calc_new_horizontal_offset(head, input.modifiers, false))
+                cmd.set_horizontal_offset(calc_new_horizontal_offset(head, input.modifiers, -1))
             }
 
             if input.key_pressed(VERTICAL_OFFSET_UP) {
                 cmd.set_vertical_offset(
                     ch,
-                    calc_new_vertical_offset(head.channel(ch), input.modifiers, true),
+                    calc_new_vertical_offset(head.channel(ch), input.modifiers, 1),
                 )
             }
             if input.key_pressed(VERTICAL_OFFSET_DOWN) {
                 cmd.set_vertical_offset(
                     ch,
-                    calc_new_vertical_offset(head.channel(ch), input.modifiers, false),
+                    calc_new_vertical_offset(head.channel(ch), input.modifiers, -1),
                 )
             }
         });

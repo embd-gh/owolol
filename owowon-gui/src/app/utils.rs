@@ -40,19 +40,15 @@ pub fn selected_voltage(
     )
 }
 
-pub fn calc_new_vertical_offset(
-    channel_info: &ChannelInfo,
-    mods: Modifiers,
-    positive: bool,
-) -> f64 {
-    (channel_info.offset + grid_offset_change(mods, positive)) as f64 / GRID_DIV_SIZE
+pub fn calc_new_vertical_offset(channel_info: &ChannelInfo, mods: Modifiers, steps: i64) -> f64 {
+    (channel_info.offset + grid_offset_change(mods, steps)) as f64 / GRID_DIV_SIZE
 }
 
-pub fn calc_new_horizontal_offset(head: &DataHeader, mods: Modifiers, positive: bool) -> f64 {
-    (head.time_base.h_offset + grid_offset_change(mods, positive)) as f64 / GRID_DIV_SIZE
+pub fn calc_new_horizontal_offset(head: &DataHeader, mods: Modifiers, steps: i64) -> f64 {
+    (head.time_base.h_offset + grid_offset_change(mods, steps)) as f64 / GRID_DIV_SIZE
 }
 
-fn grid_offset_change(mods: Modifiers, positive: bool) -> i64 {
+fn grid_offset_change(mods: Modifiers, steps: i64) -> i64 {
     let magnitude = if mods.command {
         1
     } else if mods.shift {
@@ -61,29 +57,21 @@ fn grid_offset_change(mods: Modifiers, positive: bool) -> i64 {
         GRID_DIV_SIZE_INT / 5
     };
 
-    if positive {
-        magnitude
-    } else {
-        -magnitude
-    }
+    magnitude * steps
 }
 
-pub fn calc_new_trigger_level(head: &DataHeader, mods: Modifiers, positive: bool) -> Voltage {
+pub fn calc_new_trigger_level(head: &DataHeader, mods: Modifiers, steps: i64) -> Voltage {
     let scale_per_unit = head.channel(head.trigger.items.channel).scale_per_unit();
 
-    Voltage(head.trigger.items.level.0 + trigger_level_change(mods, positive, scale_per_unit))
+    Voltage(head.trigger.items.level.0 + trigger_level_change(mods, steps, scale_per_unit))
 }
 
-fn trigger_level_change(mods: Modifiers, positive: bool, scale_per_unit: f64) -> f64 {
+fn trigger_level_change(mods: Modifiers, steps: i64, scale_per_unit: f64) -> f64 {
     let magnitude = if mods.shift {
         scale_per_unit * 5.0
     } else {
         scale_per_unit
     };
 
-    if positive {
-        magnitude
-    } else {
-        -magnitude
-    }
+    magnitude * steps as f64
 }
