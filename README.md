@@ -76,7 +76,9 @@ selection screen) shows simulated signals.
   - with `Ctrl`: vertical zoom in/out (voltage scale). This affects Ch1 (or Ch2 if Ch1 is
     disabled). Press `Alt` to force `Ch2` (if enabled).
   - with `Alt`: move trigger level up/down
-    - with `Shift` (only with keyboard): bigger steps
+    - with `Shift`: bigger steps
+  - mouse wheel with `Shift` added: the position instead of the scale, so `Shift` moves the
+    horizontal position, `Ctrl+Shift` the Ch1 position and `Ctrl+Alt+Shift` the Ch2 position
 - Horizontal offset: `ArrowLeft`/`ArrowRight`
   - with `Shift`: bigger steps
   - with `Ctrl`: smaller steps

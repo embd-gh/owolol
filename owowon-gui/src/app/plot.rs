@@ -2,8 +2,10 @@ use super::{
     analysis::{raw_samples, WEIRD_OFFSET},
     OscilloscopeUiState, OwowonApp, CH1_COLOR, CH2_COLOR,
 };
-use egui::{Color32, Ui, Vec2};
-use egui_plot::{GridInput, GridMark, HLine, Line, LineStyle, Plot, PlotBounds, PlotPoints, VLine};
+use egui::{pos2, Color32, Ui, Vec2};
+use egui_plot::{
+    GridInput, GridMark, HLine, Line, LineStyle, Plot, PlotBounds, PlotPoint, PlotPoints, VLine,
+};
 use owowon::{
     consts::GRID_DIV_SIZE,
     data::{
@@ -34,7 +36,7 @@ pub(crate) fn ui(app: &OwowonApp, ui: &mut Ui) -> bool {
     let head = *head;
     let show_fft = app.persistent_state.show_fft;
     let height = ui.available_height();
-    let hovered = Plot::new("osc")
+    let plot = Plot::new("osc")
         .height(if show_fft { height / 2.0 } else { height })
         .include_y(-128.25)
         .include_y(127.25)
@@ -94,9 +96,50 @@ pub(crate) fn ui(app: &OwowonApp, ui: &mut Ui) -> bool {
                     .color(Color32::from_rgb(160, 80, 80))
                     .style(LineStyle::Solid),
             );
-        })
-        .response
-        .hovered();
+        });
+    let hovered = plot.response.hovered();
+
+    // position markers at the left edge: where 0 V of each displayed channel is
+    let rect = plot.response.rect;
+    let painter = ui.painter().with_clip_rect(rect);
+    let mut previous_y: Option<f32> = None;
+    for (name, color, channel) in [
+        ("1", CH1_COLOR, Channel::Ch1),
+        ("2", CH2_COLOR, Channel::Ch2),
+    ] {
+        if !head.channel_enabled(channel) {
+            continue;
+        }
+        let zero = PlotPoint::new(0.0, head.channel(channel).offset as f64);
+        // a position beyond the screen keeps its marker at the edge
+        let y = plot
+            .transform
+            .position_from_point(&zero)
+            .y
+            .clamp(rect.top() + 8.0, rect.bottom() - 8.0);
+        // markers at (nearly) the same height go side by side instead of hiding each other
+        let overlaps = previous_y.is_some_and(|previous| (previous - y).abs() < 16.0);
+        let x = rect.left() + if overlaps { 20.0 } else { 0.0 };
+        previous_y = Some(y);
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                pos2(x, y - 8.0),
+                pos2(x + 14.0, y - 8.0),
+                pos2(x + 22.0, y),
+                pos2(x + 14.0, y + 8.0),
+                pos2(x, y + 8.0),
+            ],
+            color,
+            egui::Stroke::NONE,
+        ));
+        painter.text(
+            pos2(x + 8.0, y),
+            egui::Align2::CENTER_CENTER,
+            name,
+            egui::FontId::proportional(13.0),
+            Color32::BLACK,
+        );
+    }
 
     if show_fft {
         fft_ui(app, ui);

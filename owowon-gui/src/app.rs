@@ -11,8 +11,8 @@ use crate::{
     selectable_label_full_width::SelectableLabelFullWidth,
 };
 use egui::{
-    vec2, Align, Color32, Context, Direction, FontFamily, FontId, Label, Layout, RichText,
-    Rounding, ScrollArea, Stroke, TextStyle, Ui,
+    vec2, Align, Color32, Context, Direction, FontFamily, FontId, Label, Layout, Modifiers,
+    RichText, Rounding, ScrollArea, Stroke, TextStyle, Ui,
 };
 use owowon::{
     data::{
@@ -272,12 +272,6 @@ impl OwowonApp {
         let head = &self.osc_ui_state.head;
         let plot_hovered = self.plot_hovered;
         ctx.input_mut(|input| {
-            let scroll = if plot_hovered {
-                input.raw_scroll_delta.y
-            } else {
-                0.0
-            };
-
             if input.consume_shortcut(&TOGGLE_MEASUREMENT) {
                 cmd.toggle_measurements(&self.osc_ui_state);
             }
@@ -303,31 +297,57 @@ impl OwowonApp {
                 }
             };
 
-            if input.key_pressed(ZOOM_IN) || scroll > 0.0 {
-                if input.modifiers.command {
-                    try_zoom_out_vertical();
-                } else if input.modifiers.alt {
-                    cmd.set_trigger_level(calc_new_trigger_level(head, input.modifiers, 1))
-                } else if let (_, _, Some(smaller), _) = selected_time_base(head) {
-                    cmd.set_time_scale(smaller);
+            let wheel = if plot_hovered {
+                crate::knob::wheel_points(input)
+            } else {
+                0.0
+            };
+            // +1 is "clockwise": zoom in, or move up/right
+            let direction = if input.key_pressed(ZOOM_IN) || wheel > 0.0 {
+                1
+            } else if input.key_pressed(ZOOM_OUT) || wheel < 0.0 {
+                -1
+            } else {
+                0
+            };
+
+            if direction != 0 {
+                // with the keyboard, the arrow keys move the positions instead
+                match wheel_knob(input.modifiers, wheel != 0.0) {
+                    WheelKnob::TimeBase => {
+                        let (_, _, smaller, larger) = selected_time_base(head);
+                        if let Some(time) = if direction > 0 { smaller } else { larger } {
+                            cmd.set_time_scale(time);
+                        }
+                    }
+                    WheelKnob::HorizontalPosition => cmd.set_horizontal_offset(
+                        // moving the waveform to the right is a smaller offset
+                        calc_new_horizontal_offset(head, Modifiers::NONE, -direction),
+                    ),
+                    WheelKnob::VerticalScale if direction > 0 => try_zoom_out_vertical(),
+                    WheelKnob::VerticalScale => try_zoom_in_vertical(),
+                    WheelKnob::VerticalPosition => cmd.set_vertical_offset(
+                        ch,
+                        calc_new_vertical_offset(channel_info, Modifiers::NONE, direction),
+                    ),
+                    WheelKnob::TriggerLevel => cmd.set_trigger_level(calc_new_trigger_level(
+                        head,
+                        input.modifiers,
+                        direction,
+                    )),
                 }
             }
 
-            if input.zoom_delta() > 1.0 {
+            // pinch gesture; Ctrl + wheel also arrives as zoom, but is handled above
+            let pinch = if input.modifiers.command {
+                1.0
+            } else {
+                input.zoom_delta()
+            };
+            if pinch > 1.0 {
                 try_zoom_out_vertical();
             }
-
-            if input.key_pressed(ZOOM_OUT) || scroll < 0.0 {
-                if input.modifiers.command {
-                    try_zoom_in_vertical();
-                } else if input.modifiers.alt {
-                    cmd.set_trigger_level(calc_new_trigger_level(head, input.modifiers, -1))
-                } else if let (_, _, _, Some(larger)) = selected_time_base(head) {
-                    cmd.set_time_scale(larger);
-                }
-            }
-
-            if input.zoom_delta() < 1.0 {
+            if pinch < 1.0 {
                 try_zoom_in_vertical();
             }
 
@@ -455,6 +475,30 @@ impl OwowonApp {
     }
 }
 
+/// What the mouse wheel (or `PageUp`/`PageDown`) over the waveform adjusts.
+#[derive(Debug, PartialEq)]
+enum WheelKnob {
+    TimeBase,
+    HorizontalPosition,
+    /// of CH1, or of CH2 with Alt
+    VerticalScale,
+    VerticalPosition,
+    TriggerLevel,
+}
+
+/// Ctrl selects a channel and Alt alone the trigger; with `shift_selects_position`, Shift switches
+/// from the scale knob of a section to its position knob.
+fn wheel_knob(modifiers: Modifiers, shift_selects_position: bool) -> WheelKnob {
+    let position = shift_selects_position && modifiers.shift;
+    match (modifiers.command, modifiers.alt, position) {
+        (true, _, false) => WheelKnob::VerticalScale,
+        (true, _, true) => WheelKnob::VerticalPosition,
+        (false, true, _) => WheelKnob::TriggerLevel,
+        (false, false, false) => WheelKnob::TimeBase,
+        (false, false, true) => WheelKnob::HorizontalPosition,
+    }
+}
+
 fn bottom_panel_ui(ui: &mut Ui, head: &DataHeader, measurements: &[Measurements; 2]) {
     if head.channel_enabled(Channel::Ch1) {
         ui.columns(Measurements::MEASUREMENT_COUNT, |cols| {
@@ -528,4 +572,60 @@ fn update_awg_state(state: &mut AwgState, config: AwgConfig) {
         .into_iter()
         .position(|m| m == config.mode)
         .unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifiers_select_the_knob_the_wheel_turns() {
+        let m = |command, alt, shift| Modifiers {
+            command,
+            ctrl: command,
+            alt,
+            shift,
+            mac_cmd: false,
+        };
+
+        assert_eq!(
+            wheel_knob(m(false, false, false), true),
+            WheelKnob::TimeBase
+        );
+        assert_eq!(
+            wheel_knob(m(true, false, false), true),
+            WheelKnob::VerticalScale
+        );
+        assert_eq!(
+            wheel_knob(m(true, true, false), true),
+            WheelKnob::VerticalScale
+        );
+        assert_eq!(
+            wheel_knob(m(false, true, false), true),
+            WheelKnob::TriggerLevel
+        );
+
+        // Shift: the position knob of the same section
+        assert_eq!(
+            wheel_knob(m(false, false, true), true),
+            WheelKnob::HorizontalPosition
+        );
+        assert_eq!(
+            wheel_knob(m(true, false, true), true),
+            WheelKnob::VerticalPosition
+        );
+        assert_eq!(
+            wheel_knob(m(true, true, true), true),
+            WheelKnob::VerticalPosition
+        );
+        // the trigger has no position knob, and the keyboard keeps Shift for bigger steps
+        assert_eq!(
+            wheel_knob(m(false, true, true), true),
+            WheelKnob::TriggerLevel
+        );
+        assert_eq!(
+            wheel_knob(m(false, false, true), false),
+            WheelKnob::TimeBase
+        );
+    }
 }

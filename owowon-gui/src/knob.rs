@@ -1,7 +1,8 @@
 //! Rotary knob, turned with the mouse wheel (while hovering it) or by dragging up/down.
 
 use egui::{
-    vec2, Align2, Color32, CursorIcon, FontId, Sense, Stroke, Ui, Vec2, WidgetInfo, WidgetType,
+    vec2, Align2, Color32, CursorIcon, Event, FontId, InputState, MouseWheelUnit, Sense, Stroke,
+    Ui, Vec2, WidgetInfo, WidgetType,
 };
 use std::f32::consts::{PI, TAU};
 
@@ -63,11 +64,10 @@ impl<'a> Knob<'a> {
         let mut turned = -response.drag_delta().y / DRAG_PER_STEP * SCROLL_PER_STEP;
         if response.hovered() {
             turned += ui.input_mut(|input| {
-                let scrolled = input.raw_scroll_delta.y;
-                // the wheel turns the knob: don't also scroll the panel or zoom the plot
+                // the wheel turns the knob: don't also scroll the panel
                 input.raw_scroll_delta = Vec2::ZERO;
                 input.smooth_scroll_delta = Vec2::ZERO;
-                scrolled
+                wheel_points(input)
             });
         }
         let steps = ui.data_mut(|data| {
@@ -142,6 +142,28 @@ impl<'a> Knob<'a> {
     }
 }
 
+/// How far the mouse wheel was turned this frame, in scroll points; positive is up.
+///
+/// Unlike `raw_scroll_delta`, this also works while Ctrl (which egui turns into zooming) or Shift
+/// (which turns it into horizontal scrolling, hence the sum of both axes) is held.
+pub fn wheel_points(input: &InputState) -> f32 {
+    input
+        .events
+        .iter()
+        .map(|event| match event {
+            Event::MouseWheel { unit, delta, .. } => {
+                (delta.x + delta.y)
+                    * match unit {
+                        MouseWheelUnit::Point => 1.0,
+                        MouseWheelUnit::Line => SCROLL_PER_STEP,
+                        MouseWheelUnit::Page => 8.0 * SCROLL_PER_STEP,
+                    }
+            }
+            _ => 0.0,
+        })
+        .sum()
+}
+
 /// Adds `turned` (in scroll points) to what is `pending` and takes the whole steps out of it.
 fn take_steps(pending: &mut f32, turned: f32) -> i32 {
     *pending += turned;
@@ -165,7 +187,29 @@ mod tests {
 
     #[test]
     fn scrolling_over_the_knob_turns_it_and_uses_up_the_scroll() {
-        use egui::{pos2, Event, RawInput, Rect};
+        use egui::{pos2, Modifiers, RawInput, Rect};
+
+        // the events egui-winit sends for wheel notches
+        let wheel = |lines: f32| {
+            vec![
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Line,
+                    delta: vec2(0.0, lines),
+                    modifiers: Modifiers::NONE,
+                },
+                Event::Scroll(vec2(0.0, lines * 50.0)),
+            ]
+        };
+        let wheel_with_ctrl = |lines: f32| {
+            vec![
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Line,
+                    delta: vec2(0.0, lines),
+                    modifiers: Modifiers::CTRL,
+                },
+                Event::Zoom((lines * 50.0 / 200.0).exp()),
+            ]
+        };
 
         let ctx = egui::Context::default();
         let frame = |events: Vec<Event>| {
@@ -187,15 +231,13 @@ mod tests {
         frame(vec![]);
         frame(vec![Event::PointerMoved(pos2(100.0, 60.0))]);
         frame(vec![]);
-        assert_eq!(frame(vec![Event::Scroll(vec2(0.0, 50.0))]), (1, Vec2::ZERO));
-        assert_eq!(frame(vec![Event::Scroll(vec2(0.0, -100.0))]).0, -2);
+        assert_eq!(frame(wheel(1.0)), (1, Vec2::ZERO));
+        assert_eq!(frame(wheel(-2.0)).0, -2);
+        assert_eq!(frame(wheel_with_ctrl(1.0)).0, 1);
 
         // away from the knob, the scroll is left for the rest of the UI
         frame(vec![Event::PointerMoved(pos2(100.0, 190.0))]);
         frame(vec![]);
-        assert_eq!(
-            frame(vec![Event::Scroll(vec2(0.0, 50.0))]),
-            (0, vec2(0.0, 50.0))
-        );
+        assert_eq!(frame(wheel(1.0)), (0, vec2(0.0, 50.0)));
     }
 }
