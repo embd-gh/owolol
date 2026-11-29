@@ -1,6 +1,7 @@
+use arrayvec::ArrayVec;
 use egui::Context;
 use owowon::{
-    consts::GRID_DIV_SIZE,
+    consts::{GRID_DIV_SIZE, SAMPLES},
     data::{
         head::{ChannelDisplay, DataHeader, RunStatus},
         measurement::{
@@ -139,38 +140,23 @@ impl DeviceRun {
                         }
                     }
 
-                    let dt = head.time_base.scale.0 / GRID_DIV_SIZE;
-                    head.sample.sampling_rate = SamplingRate(1.0 / dt);
-                    let mut signal = |ch: usize, volts_at: fn(f64) -> f64| {
-                        let info = head.channels[ch];
-                        (info.display == ChannelDisplay::On).then(|| {
-                            (0..owowon::consts::SAMPLES)
-                                .map(|i| {
-                                    noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
-                                    let t =
-                                        (i as f64 - 149.0 + head.time_base.h_offset as f64) * dt;
-                                    let units = volts_at(t) / info.scale_per_unit()
-                                        + info.offset as f64
-                                        + (noise >> 16) as f64 / 65536.0
-                                        - 0.5;
-                                    units.round().clamp(-128.0, 127.0) as i8 as u8
-                                })
-                                .collect()
-                        })
+                    head.sample.sampling_rate =
+                        SamplingRate(GRID_DIV_SIZE / head.time_base.scale.0);
+                    let mut random = || {
+                        noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (noise >> 8) as f64 / (1 << 24) as f64
                     };
                     let signal_data = SignalData {
-                        // keep in sync with the measurements below
-                        ch0_data: signal(0, |t| (TAU * 1e3 * t).sin()),
-                        ch1_data: signal(1, |t| (TAU * 3e3 * t).sin().signum() * 0.5),
+                        ch0_data: demo_samples(&head, 0, &mut random),
+                        ch1_data: demo_samples(&head, 1, &mut random),
                         header: head,
                     };
 
                     let data = OscilloscopeData {
                         measurements: measurements_enabled.then(|| {
                             [
-                                // a sine takes 0.295 periods from 10% to 90%
-                                demo_measurements(1.0, 1e3, 295e-6),
-                                demo_measurements(0.5, 3e3, 0.0),
+                                demo_measurements(&DEMO_SIGNALS[0]),
+                                demo_measurements(&DEMO_SIGNALS[1]),
                             ]
                         }),
                         signal_data,
@@ -216,17 +202,70 @@ impl DeviceRun {
     }
 }
 
-/// What the device would measure on a symmetric demo signal.
-fn demo_measurements(amplitude: f64, frequency: f64, rise_time: f64) -> Measurements {
+struct DemoSignal {
+    frequency: f64,
+    /// in volts, the signal swings symmetrically around 0 V by this much
+    amplitude: f64,
+    /// -1..=1 for a time given in periods
+    shape: fn(f64) -> f64,
+    /// 10% to 90%, in periods
+    rise_time: f64,
+}
+
+const DEMO_SIGNALS: [DemoSignal; 2] = [
+    DemoSignal {
+        frequency: 1e3,
+        amplitude: 1.0,
+        shape: |periods| (TAU * periods).sin(),
+        rise_time: 0.295,
+    },
+    DemoSignal {
+        frequency: 3e3,
+        amplitude: 0.5,
+        shape: |periods| (TAU * periods).sin().signum(),
+        rise_time: 0.0,
+    },
+];
+
+/// The on-screen samples of a demo channel, `None` if it is not displayed.
+/// `random` returns values in `0.0..1.0`.
+fn demo_samples(
+    head: &DataHeader,
+    ch: usize,
+    random: &mut impl FnMut() -> f64,
+) -> Option<ArrayVec<u8, 1024>> {
+    let info = head.channels[ch];
+    let signal = &DEMO_SIGNALS[ch];
+    let dt = head.time_base.scale.0 / GRID_DIV_SIZE;
+
+    (info.display == ChannelDisplay::On).then(|| {
+        (0..SAMPLES)
+            .map(|i| {
+                let mut t = (i as f64 - 149.0 + head.time_base.h_offset as f64) * dt;
+                if signal.frequency * dt > 0.5 {
+                    // Too slow to follow the signal. A device samples out of step with it and
+                    // shows a noisy band; sampling exactly in step would draw a flat line.
+                    t += random() * dt;
+                }
+                let volts = signal.amplitude * (signal.shape)(signal.frequency * t);
+                let units = volts / info.scale_per_unit() + info.offset as f64 + random() - 0.5;
+                units.round().clamp(-128.0, 127.0) as i8 as u8
+            })
+            .collect()
+    })
+}
+
+/// What the device would measure on a demo signal.
+fn demo_measurements(signal: &DemoSignal) -> Measurements {
     let value = |v| Some(ScaledNumber(v));
     Measurements {
-        peak_to_peak: PeakToPeak(value(2.0 * amplitude)),
-        amplitude: Amplitude(value(2.0 * amplitude)),
+        peak_to_peak: PeakToPeak(value(2.0 * signal.amplitude)),
+        amplitude: Amplitude(value(2.0 * signal.amplitude)),
         average: Average(value(0.0)),
-        frequency: measurement::Frequency(value(frequency)),
-        period: Period(value(1.0 / frequency)),
-        rise_time: RiseTime(value(rise_time)),
-        peak_width: PeakWidth(value(0.5 / frequency)),
+        frequency: measurement::Frequency(value(signal.frequency)),
+        period: Period(value(1.0 / signal.frequency)),
+        rise_time: RiseTime(value(signal.rise_time / signal.frequency)),
+        peak_width: PeakWidth(value(0.5 / signal.frequency)),
     }
 }
 
@@ -257,5 +296,31 @@ fn demo_apply(head: &mut DataHeader, cmd: OscilloscopeCommand) {
         SetAcquisitionMode(mode) => head.sample.sample_type = mode,
         SetAcquisitionDepth(depth) => head.sample.depmem = depth,
         Auto => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_signal_stays_visible_at_slow_time_bases() {
+        let mut head = DataHeader::default();
+        head.channels[0].scale = Voltage(0.05); // 0.5 V/div with the 10X probe
+
+        // 50 ms/div is exactly 2 periods of the 1 kHz sine per sample
+        for time_base in [500e-6, 20e-3, 50e-3, 1.0] {
+            head.time_base.scale = Time(time_base);
+            let mut seed = 0.0;
+            let samples = demo_samples(&head, 0, &mut || {
+                seed = (seed + 0.618) % 1.0;
+                seed
+            })
+            .unwrap();
+            let units = samples.iter().map(|&v| v as i8);
+            let swing = units.clone().max().unwrap() - units.min().unwrap();
+            // 2 V peak to peak is 100 units
+            assert!(swing > 80, "{time_base} s/div: swing of {swing} units");
+        }
     }
 }

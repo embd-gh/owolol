@@ -16,3 +16,4 @@ snafu = { workspace = true }
 
 owowon = { path = ".." }
 rustfft = "6.4.1"
+arrayvec = "0.7"
