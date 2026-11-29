@@ -12,12 +12,11 @@ https://github.com/seritools/owowon/assets/5844066/8ce4500a-6455-44d2-8d2e-5c12d
 
 https://github.com/seritools/owowon/assets/5844066/39abd056-9cb6-4d76-b3cf-fb16e1796c3d
 
-## Windows only
+## Linux port
 
-I mostly created this for myself, putting on the reverse engineering hat to figure out how to talk
-to the device, giving egui a spin UI-wise, and checking out the WinUSB support of the Windows
-Runtime. The USB communication is thus tied to Windows right now, but should be able to be ported
-without too much hassle. The rest of the program is platform agnostic, to the extent that egui is.
+This branch replaces the original WinRT/WinUSB communication with [`nusb`](https://crates.io/crates/nusb)
+(pure Rust, cross-platform). It builds and starts on Ubuntu, but has **not been run against a real
+oscilloscope yet**.
 
 ## Supported devices
 
@@ -28,11 +27,15 @@ pull requests if you like to expand the support.
 
 ## Installation
 
-The official Owon software uses `libusb` as driver, but since I wanted to give WinRT/WinUSB a spin,
-I "converted" it into a WinUSB device using [Zadig](https://zadig.akeo.ie/). The corresponding
-driver is provided in the `winusb driver` folder in this repository, but you can [generate your
-own](docs/zadig.png) through that tool if you like. You'll need it for the program to detect the
-oscilloscope.
+Linux: allow access to the oscilloscope without root, then replug it:
+
+```sh
+sudo cp 70-owon-hds.rules /etc/udev/rules.d/ && sudo udevadm control --reload
+cargo run --release -p owowon-gui
+```
+
+Windows: the device needs the WinUSB driver, e.g. via [Zadig](https://zadig.akeo.ie/)
+([screenshot](docs/zadig.png)) or the one in the `winusb driver` folder.
 
 ## Features
 
@@ -50,6 +53,10 @@ oscilloscope.
   - Trigger: Source, level (see [limitations](#limitations) below), mode, triggering edge, coupling
   - Measurements
   - Function generator (see [limitations](#limitations) below)
+- CSV export of the on-screen waveform ("save CSV" in the top bar, written to the working directory)
+- FFT view ("FFT" in the top bar): Hann window, dBV RMS, optionally averaged over the last "avg"
+  frames to lower the noise floor. Computed from the 300 on-screen samples,
+  so it only has 149 frequency bins up to half the on-screen sample rate (12.5 / time base).
 
 Note: DMM readout/control support is technically possible, but currently not implemented.
 

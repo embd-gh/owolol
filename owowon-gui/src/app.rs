@@ -7,7 +7,6 @@ use self::{
 };
 use crate::{
     device_run::{DeviceRun, DeviceRunState},
-    device_select::DeviceSelector,
     optional_sender::OptionalSender,
     selectable_label_full_width::SelectableLabelFullWidth,
 };
@@ -24,10 +23,9 @@ use owowon::{
     device::Device,
     InitialDeviceRunConfig, OscilloscopeMessage, OscilloscopeRunCommand,
 };
-use std::{collections::HashMap, fmt::Write, sync::Arc, time::Duration};
-use tokio::sync::RwLock;
-use windows::{core::HSTRING, Devices::Enumeration::DeviceInformation};
+use std::{fmt::Write, time::Duration};
 
+mod analysis;
 mod cmds;
 mod plot;
 mod shortcuts;
@@ -39,6 +37,7 @@ pub struct OscilloscopeUiState {
     head: DataHeader,
     ch1_data: Vec<u8>,
     ch2_data: Vec<u8>,
+    spectra: [analysis::Spectrum; 2],
     measurements: Option<[Measurements; 2]>,
     acquisition_duration: Duration,
 }
@@ -48,6 +47,9 @@ pub struct OscilloscopeUiState {
 pub struct PersistentState {
     selected_device: Option<String>,
     measurements_enabled: bool,
+    show_fft: bool,
+    /// number of frames the FFT is averaged over
+    fft_average: u32,
 }
 
 #[derive(Default)]
@@ -72,7 +74,8 @@ pub struct OwowonApp {
     osc_ui_state: OscilloscopeUiState,
 
     last_device_error: Option<String>,
-    device_selector: Option<DeviceSelector>,
+    /// result of the last CSV export, shown in the top bar
+    last_export: Option<String>,
     device_run: DeviceRunState,
 
     awg_state: AwgState,
@@ -119,23 +122,10 @@ impl OwowonApp {
             ..Default::default()
         };
 
-        let egui_ctx = cc.egui_ctx.clone();
+        let mut app = app;
 
-        let device_selector = DeviceSelector::new(move || egui_ctx.request_repaint()).ok();
-
-        let selected_device_id: Option<HSTRING> = app
-            .persistent_state
-            .selected_device
-            .as_ref()
-            .map(Into::into);
-
-        let mut app = OwowonApp {
-            device_selector,
-            ..app
-        };
-
-        if let Some(selected_device_id) = selected_device_id {
-            app.try_select_device(selected_device_id, &cc.egui_ctx);
+        if let Some(selected_device_id) = app.persistent_state.selected_device.clone() {
+            app.try_select_device(&selected_device_id, &cc.egui_ctx);
         }
 
         app
@@ -144,11 +134,6 @@ impl OwowonApp {
 
 impl eframe::App for OwowonApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let device_list = match self.device_list_or_fail_ui(ctx) {
-            Some(value) => value,
-            None => return,
-        };
-
         self.update_device_run();
         self.persistent_state.measurements_enabled = self.osc_ui_state.measurements.is_some();
         let command_tx = match &mut self.device_run {
@@ -182,21 +167,28 @@ impl eframe::App for OwowonApp {
                     ui.label(error);
                 }
                 ui.heading("Select device");
+                // no hotplug watcher: just re-list the devices once a second
+                ctx.request_repaint_after(Duration::from_secs(1));
                 ui.group(|ui| {
-                    let devices = device_list.blocking_read();
+                    let devices = match owowon::device::list_device_ids() {
+                        Ok(devices) => devices,
+                        Err(e) => {
+                            ui.label(snafu::Report::from_error(e).to_string());
+                            return;
+                        }
+                    };
                     if devices.is_empty() {
                         ui.label("No devices found");
                         return;
                     }
 
-                    for device in device_list.blocking_read().values() {
-                        let device_id = device.Id().unwrap();
+                    for device_id in devices {
                         if ui
-                            .add(SelectableLabelFullWidth::new(false, device_id.to_string()))
+                            .add(SelectableLabelFullWidth::new(false, device_id.clone()))
                             .clicked()
                         {
-                            self.persistent_state.selected_device = Some(device_id.to_string());
-                            self.try_select_device(device_id, ctx);
+                            self.try_select_device(&device_id, ctx);
+                            self.persistent_state.selected_device = Some(device_id);
                         }
                     }
                 });
@@ -312,27 +304,7 @@ impl OwowonApp {
         });
     }
 
-    fn device_list_or_fail_ui(
-        &mut self,
-        ctx: &egui::Context,
-    ) -> Option<Arc<RwLock<HashMap<String, DeviceInformation>>>> {
-        let device_list = if let Some(s) = self.device_selector.as_ref() {
-            s.list().clone()
-        } else {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.heading("Error");
-                ui.label("Could not initialize device selector");
-
-                if ui.button("Quit").clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            });
-            return None;
-        };
-        Some(device_list)
-    }
-
-    fn try_select_device(&mut self, device_id: impl Into<HSTRING>, ctx: &Context) {
+    fn try_select_device(&mut self, device_id: &str, ctx: &Context) {
         match Device::blocking_from_device_id(device_id).map(|d| {
             DeviceRun::new(
                 d,
@@ -368,7 +340,7 @@ impl OwowonApp {
                 match channel.try_recv() {
                     Ok(OscilloscopeMessage::Data(data)) => {
                         let state = &mut self.osc_ui_state;
-                        update_osc_ui_state(state, data);
+                        update_osc_ui_state(state, data, self.persistent_state.fft_average);
                     }
                     Ok(OscilloscopeMessage::Awg(awg_config)) => {
                         update_awg_state(&mut self.awg_state, awg_config)
@@ -390,6 +362,21 @@ impl OwowonApp {
             columns[0].with_layout(Layout::left_to_right(Align::Center), |ui| {
                 if ui.button("disconnect").clicked() {
                     self.device_run.stop();
+                }
+                ui.toggle_value(&mut self.persistent_state.show_fft, "FFT");
+                if self.persistent_state.show_fft {
+                    ui.add(
+                        egui::DragValue::new(&mut self.persistent_state.fft_average)
+                            .clamp_range(1..=1000)
+                            .prefix("avg "),
+                    )
+                    .on_hover_text("Number of frames the FFT is averaged over");
+                }
+                if ui.button("save CSV").clicked() {
+                    self.last_export = Some(save_csv(&self.osc_ui_state));
+                }
+                if let Some(last_export) = &self.last_export {
+                    ui.small(last_export);
                 }
             });
 
@@ -436,7 +423,30 @@ fn bottom_panel_ui(ui: &mut Ui, head: &DataHeader, measurements: &[Measurements;
     }
 }
 
-fn update_osc_ui_state(state: &mut OscilloscopeUiState, data: owowon::OscilloscopeData) {
+/// Returns a message for the user.
+fn save_csv(state: &OscilloscopeUiState) -> String {
+    // shortcut: fixed name in the working directory, add a file dialog (`rfd`) if that annoys
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let path = std::env::current_dir()
+        .unwrap_or_default()
+        .join(format!("owowon-{secs}.csv"));
+
+    match std::fs::write(
+        &path,
+        analysis::csv(&state.head, &state.ch1_data, &state.ch2_data),
+    ) {
+        Ok(()) => format!("saved {}", path.display()),
+        Err(e) => format!("could not save {}: {e}", path.display()),
+    }
+}
+
+fn update_osc_ui_state(
+    state: &mut OscilloscopeUiState,
+    data: owowon::OscilloscopeData,
+    fft_average: u32,
+) {
     state.head = data.signal_data.header;
     state.ch1_data.clear();
     if let Some(ch) = data.signal_data.ch0_data {
@@ -445,6 +455,12 @@ fn update_osc_ui_state(state: &mut OscilloscopeUiState, data: owowon::Oscillosco
     state.ch2_data.clear();
     if let Some(ch) = data.signal_data.ch1_data {
         state.ch2_data.extend(ch);
+    }
+    let dt = analysis::seconds_per_sample(&state.head);
+    let channel_data = [&state.ch1_data, &state.ch2_data];
+    for (i, spectrum) in state.spectra.iter_mut().enumerate() {
+        let volts = analysis::volts(channel_data[i], &state.head.channels[i]);
+        spectrum.add_frame(&volts, dt, fft_average);
     }
     state.measurements = data.measurements;
     state.acquisition_duration = data.acquisition_duration

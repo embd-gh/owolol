@@ -8,7 +8,11 @@ use crate::{
     OscilloscopeMessage, OscilloscopeRunCommand, OscilloscopeRunSetting, SignalData,
 };
 use arrayvec::ArrayVec;
-use snafu::{ensure, Location, OptionExt, ResultExt, Snafu};
+use nusb::{
+    transfer::{Buffer, Bulk, EndpointDirection, In, Out, TransferError},
+    DeviceInfo, Endpoint, Interface, MaybeFuture,
+};
+use snafu::{Location, OptionExt, ResultExt, Snafu};
 use std::{
     io::Write,
     str::{from_utf8, Utf8Error},
@@ -18,170 +22,117 @@ use tokio::{
     sync::mpsc::{self, error::TryRecvError},
     time::{error::Elapsed, timeout, Instant},
 };
-use windows::{
-    core::HSTRING,
-    Devices::{
-        Enumeration::DeviceInformation,
-        Usb::{UsbBulkInPipe, UsbBulkOutPipe, UsbDevice, UsbInterface, UsbWriteOptions},
-    },
-    Storage::Streams::{DataReader, DataWriter},
-};
 
-pub const VID: u32 = 0x5345;
-pub const PID: u32 = 0x1234;
+pub const VID: u16 = 0x5345;
+pub const PID: u16 = 0x1234;
+
+const EP_IN: u8 = 0x81;
+const EP_OUT: u8 = 0x01;
 
 pub const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_PAUSE: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Snafu)]
 pub enum FromUsbDeviceError {
-    WrongVidPid {
-        vid: u32,
-        pid: u32,
-    },
+    #[snafu(display("device not found (unplugged, or moved to another USB port?)"))]
+    NotFound,
     #[snafu(context(false))]
-    Windows {
-        source: WindowsError,
-    },
-    #[snafu(context(false))]
-    DeviceInitialization {
-        source: DeviceInitializationError,
-    },
+    Usb { source: UsbError },
 }
 
-impl From<windows::core::Error> for FromUsbDeviceError {
+impl From<nusb::Error> for FromUsbDeviceError {
     #[track_caller]
-    fn from(source: windows::core::Error) -> Self {
-        FromUsbDeviceError::Windows {
-            source: WindowsError::from(source),
-        }
-    }
-}
-
-#[derive(Debug, Snafu)]
-pub enum DeviceInitializationError {
-    #[snafu(context(false))]
-    Windows {
-        source: WindowsError,
-    },
-    BulkInPipeNotFound,
-    BulkOutPipeNotFound,
-}
-
-impl From<windows::core::Error> for DeviceInitializationError {
-    #[track_caller]
-    fn from(source: windows::core::Error) -> Self {
-        DeviceInitializationError::Windows {
-            source: WindowsError::from(source),
+    fn from(source: nusb::Error) -> Self {
+        FromUsbDeviceError::Usb {
+            source: UsbError::from(source),
         }
     }
 }
 
 #[derive(Debug, Snafu)]
 #[snafu(context(false))]
-pub struct WindowsError {
+pub struct UsbError {
     #[snafu(implicit)]
     location: Location,
-    source: windows::core::Error,
+    source: nusb::Error,
 }
 
-#[allow(dead_code)]
+fn matching_devices() -> Result<impl Iterator<Item = DeviceInfo>, UsbError> {
+    Ok(nusb::list_devices()
+        .wait()?
+        .filter(|d| d.vendor_id() == VID && d.product_id() == PID))
+}
+
+/// Bus + port path (like sysfs, e.g. `1-2.3`): stays the same across replugs into the same port.
+fn device_id(info: &DeviceInfo) -> String {
+    let ports: Vec<String> = info.port_chain().iter().map(u8::to_string).collect();
+    format!("{}-{}", info.bus_id(), ports.join("."))
+}
+
+/// IDs of all connected oscilloscopes, usable with [`Device::from_device_id`].
+pub fn list_device_ids() -> Result<Vec<String>, UsbError> {
+    Ok(matching_devices()?.map(|d| device_id(&d)).collect())
+}
+
 pub struct Device {
-    device: UsbDevice,
-    interface: UsbInterface,
-    bulk_in: UsbBulkInPipe,
-    bulk_out: UsbBulkOutPipe,
+    interface: Interface,
 }
 
 impl Device {
     pub async fn from_first_vid_pid_match() -> Result<Self, FromUsbDeviceError> {
-        let selector = UsbDevice::GetDeviceSelectorVidPidOnly(VID, PID)?;
-
-        let device = DeviceInformation::FindAllAsyncAqsFilter(&selector)?
-            .await?
-            .into_iter()
-            .next()
-            .expect("no device found");
-
-        let device = UsbDevice::FromIdAsync(&device.Id()?)?.await?;
-
-        Self::from_usb_device(device)
+        Self::open(matching_devices()?.next().context(NotFoundSnafu)?)
     }
 
-    pub async fn from_device_id(device_id: impl Into<HSTRING>) -> Result<Self, FromUsbDeviceError> {
-        let device = UsbDevice::FromIdAsync(&device_id.into())?.await?;
-
-        Self::from_usb_device(device)
+    pub async fn from_device_id(device_id: &str) -> Result<Self, FromUsbDeviceError> {
+        Self::blocking_from_device_id(device_id)
     }
 
-    pub fn blocking_from_device_id(
-        device_id: impl Into<HSTRING>,
-    ) -> Result<Self, FromUsbDeviceError> {
-        let device = UsbDevice::FromIdAsync(&device_id.into())?.get()?;
-
-        Self::from_usb_device(device)
+    pub fn blocking_from_device_id(id: &str) -> Result<Self, FromUsbDeviceError> {
+        Self::open(
+            matching_devices()?
+                .find(|d| device_id(d) == id)
+                .context(NotFoundSnafu)?,
+        )
     }
 
-    pub fn from_usb_device(device: UsbDevice) -> Result<Self, FromUsbDeviceError> {
-        let descriptor = device.DeviceDescriptor()?;
-        let vid = descriptor.VendorId()?;
-        let pid = descriptor.ProductId()?;
-
-        ensure!(vid == VID && pid == PID, WrongVidPidSnafu { vid, pid });
-
-        Ok(Self::initialize_device(device)?)
+    fn open(info: DeviceInfo) -> Result<Self, FromUsbDeviceError> {
+        let interface = info.open().wait()?.detach_and_claim_interface(0).wait()?;
+        Ok(Self { interface })
     }
 
-    fn initialize_device(device: UsbDevice) -> Result<Self, DeviceInitializationError> {
-        let interface = device.DefaultInterface()?;
-
-        let bulk_in = interface
-            .BulkInPipes()?
-            .into_iter()
-            .find(|p| {
-                matches!(
-                    p.EndpointDescriptor().and_then(|ed| ed.EndpointNumber()),
-                    Ok(1)
-                )
-            })
-            .context(BulkInPipeNotFoundSnafu)?;
-
-        let bulk_out = interface
-            .BulkOutPipes()?
-            .into_iter()
-            .find(|p| {
-                matches!(
-                    p.EndpointDescriptor().and_then(|ed| ed.EndpointNumber()),
-                    Ok(1)
-                )
-            })
-            .context(BulkOutPipeNotFoundSnafu)?;
-
-        bulk_out.SetWriteOptions(UsbWriteOptions::AutoClearStall)?;
-
-        Ok(Self {
-            device,
-            interface,
-            bulk_in,
-            bulk_out,
-        })
-    }
-
-    pub fn raw_io(&self) -> Result<Io, WindowsError> {
-        let input = self.bulk_in.InputStream()?;
-        let output = self.bulk_out.OutputStream()?;
+    pub fn raw_io(&self) -> Result<Io, UsbError> {
         Ok(Io {
-            r: DataReader::CreateDataReader(&input)?,
-            w: DataWriter::CreateDataWriter(&output)?,
+            r: self.interface.endpoint(EP_IN)?,
+            w: self.interface.endpoint(EP_OUT)?,
+            unread: Vec::new(),
             last_write: Instant::now(),
         })
     }
 }
 
 pub struct Io {
-    r: DataReader,
-    w: DataWriter,
+    r: Endpoint<Bulk, In>,
+    w: Endpoint<Bulk, Out>,
+    /// received bytes that did not fit into the caller's buffer yet
+    unread: Vec<u8>,
     last_write: Instant,
+}
+
+/// A previous call that timed out (its future got dropped) leaves its transfer queued.
+async fn cancel_pending<D: EndpointDirection>(ep: &mut Endpoint<Bulk, D>) {
+    if ep.pending() > 0 {
+        ep.cancel_all();
+        while ep.pending() > 0 {
+            ep.next_complete().await;
+        }
+    }
+}
+
+fn take_unread<'a>(unread: &mut Vec<u8>, buf: &'a mut [u8]) -> &'a mut [u8] {
+    let n = buf.len().min(unread.len());
+    buf[..n].copy_from_slice(&unread[..n]);
+    unread.drain(..n);
+    &mut buf[..n]
 }
 
 impl Io {
@@ -197,9 +148,9 @@ impl Io {
         self.raw_send_nowait(command).await
     }
 
-    pub async fn send_with_writer<'a>(
-        &'a mut self,
-        f: impl FnOnce(&mut IoWriter<'a>) -> Result<(), std::io::Error>,
+    pub async fn send_with_writer(
+        &mut self,
+        f: impl FnOnce(&mut Vec<u8>) -> Result<(), std::io::Error>,
     ) -> Result<(), IoError> {
         timeout(IO_TIMEOUT, self.raw_send_with_writer(f)).await?
     }
@@ -218,75 +169,68 @@ impl Io {
     }
 
     pub async fn raw_recv<'a>(&mut self, buf: &'a mut [u8]) -> Result<&'a mut [u8], IoError> {
-        assert!(buf.len() <= u32::MAX as usize);
+        if self.unread.is_empty() {
+            cancel_pending(&mut self.r).await;
 
-        let bytes_read = self.r.LoadAsync(buf.len() as u32)?.await?;
-        let buf_len = buf.len();
+            // IN transfers must be a multiple of the max packet size; they end at a short packet
+            let mps = self.r.max_packet_size();
+            self.r
+                .submit(Buffer::new(buf.len().max(1).div_ceil(mps) * mps));
+            let completion = self.r.next_complete().await;
+            completion.status?;
+            self.unread
+                .extend_from_slice(&completion.buffer[..completion.actual_len]);
+        }
 
-        let sliced_buf = &mut buf[..buf_len.min(bytes_read as usize)];
-        self.r.ReadBytes(sliced_buf)?;
-
-        Ok(sliced_buf)
+        Ok(take_unread(&mut self.unread, buf))
     }
 
     pub async fn raw_send_nowait(&mut self, command: &[u8]) -> Result<(), IoError> {
-        self.w.WriteBytes(command)?;
+        cancel_pending(&mut self.w).await;
 
         self.last_write = Instant::now();
-        self.w.StoreAsync()?.await?;
-
-        Ok(())
-    }
-
-    pub async fn raw_send_with_writer<'a>(
-        &'a mut self,
-        f: impl FnOnce(&mut IoWriter<'a>) -> Result<(), std::io::Error>,
-    ) -> Result<(), IoError> {
-        let mut io_writer = IoWriter(&self.w);
-        f(&mut io_writer)?;
-
-        if let Some(wait) = MIN_PAUSE.checked_sub(self.last_write.elapsed()) {
-            tokio::time::sleep(wait).await;
+        self.w.submit(command.to_vec().into());
+        let status = self.w.next_complete().await.status;
+        if status == Err(TransferError::Stall) {
+            // the Windows version used `UsbWriteOptions::AutoClearStall`
+            let _ = self.w.clear_halt().wait();
         }
 
-        self.last_write = Instant::now();
-        self.w.StoreAsync()?.await?;
+        Ok(status?)
+    }
 
-        Ok(())
+    pub async fn raw_send_with_writer(
+        &mut self,
+        f: impl FnOnce(&mut Vec<u8>) -> Result<(), std::io::Error>,
+    ) -> Result<(), IoError> {
+        let mut command = Vec::new();
+        f(&mut command)?;
+
+        self.raw_send(&command).await
     }
 }
-
-pub struct IoWriter<'a>(&'a DataWriter);
 
 #[derive(Debug, Snafu)]
 pub enum IoError {
     #[snafu(transparent)]
-    Windows { source: WindowsError },
+    Usb { source: UsbError },
+    #[snafu(context(false))]
+    Transfer { source: TransferError },
     #[snafu(context(false))]
     Io { source: std::io::Error },
     #[snafu(context(false))]
     Timeout { source: Elapsed },
 }
 
-impl From<windows::core::Error> for IoError {
-    #[track_caller]
-    fn from(source: windows::core::Error) -> Self {
-        IoError::Windows {
-            source: WindowsError::from(source),
-        }
-    }
-}
-
-impl<'a> Write for IoWriter<'a> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .WriteBytes(buf)
-            .map(|_| buf.len())
-            .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn take_unread_keeps_the_rest_for_the_next_read() {
+        let mut unread = vec![1, 2, 3];
+        let mut buf = [0u8; 2];
+        assert_eq!(super::take_unread(&mut unread, &mut buf), [1, 2]);
+        assert_eq!(super::take_unread(&mut unread, &mut buf), [3]);
+        assert!(super::take_unread(&mut unread, &mut buf).is_empty());
     }
 }
 
@@ -683,7 +627,7 @@ async fn get_measurements(
 #[derive(Debug, Snafu)]
 pub enum RunError {
     IoOpen {
-        source: WindowsError,
+        source: UsbError,
     },
     #[snafu(context(false))]
     SendCommand {

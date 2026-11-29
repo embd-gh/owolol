@@ -1,9 +1,15 @@
-use super::{OscilloscopeUiState, OwowonApp};
+use super::{
+    analysis::{raw_samples, WEIRD_OFFSET},
+    OscilloscopeUiState, OwowonApp,
+};
 use egui::{Color32, Ui, Vec2};
 use egui_plot::{GridInput, GridMark, HLine, Line, LineStyle, Plot, PlotPoints, VLine};
 use owowon::{
-    consts::{GRID_DIV_COUNT_HORIZONTAL, GRID_DIV_SIZE, SAMPLES},
-    data::{head::Channel, units::Voltage},
+    consts::GRID_DIV_SIZE,
+    data::{
+        head::Channel,
+        units::{Frequency, Voltage},
+    },
 };
 use std::ops::Deref;
 
@@ -25,7 +31,10 @@ pub(crate) fn ui(app: &OwowonApp, ui: &mut Ui) {
     };
 
     let head = *head;
+    let show_fft = app.persistent_state.show_fft;
+    let height = ui.available_height();
     Plot::new("osc")
+        .height(if show_fft { height / 2.0 } else { height })
         .include_y(-128.25)
         .include_y(127.25)
         .include_x(-150.0f32)
@@ -85,41 +94,43 @@ pub(crate) fn ui(app: &OwowonApp, ui: &mut Ui) {
                     .style(LineStyle::Solid),
             );
         });
+
+    if show_fft {
+        fft_ui(app, ui);
+    }
 }
 
 fn prep_channel_data(data: &[u8]) -> PlotPoints {
-    const WEIRD_OFFSET: f64 = GRID_DIV_SIZE * GRID_DIV_COUNT_HORIZONTAL / 2.0 - 1.0;
-
-    fn two((i, [val1, val2]): (usize, [u8; 2])) -> [f64; 2] {
-        [
-            i as f64 - WEIRD_OFFSET,
-            ((val1 as i8 as f64) + (val2 as i8 as f64)) / 2.0,
-        ]
-    }
-
-    fn one((i, val): (usize, u8)) -> [f64; 2] {
-        [i as f64 - WEIRD_OFFSET, val as i8 as f64]
-    }
-
-    let vec = if data.len() != SAMPLES {
-        data.as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
+    PlotPoints::Owned(
+        raw_samples(data)
+            .into_iter()
             .enumerate()
-            .map(two)
-            .map(Into::into)
-            .collect()
-    } else {
-        data.iter()
-            .copied()
-            .enumerate()
-            .map(one)
-            .map(Into::into)
-            .collect()
-    };
+            .map(|(i, y)| [i as f64 - WEIRD_OFFSET, y].into())
+            .collect(),
+    )
+}
 
-    PlotPoints::Owned(vec)
+fn fft_ui(app: &OwowonApp, ui: &mut Ui) {
+    Plot::new("fft")
+        .include_y(-80.0)
+        .include_y(20.0)
+        .allow_scroll(false)
+        .x_axis_formatter(|x, _, _| Frequency(x.value).to_string())
+        .y_axis_formatter(|y, _, _| format!("{} dBV", y.value))
+        .label_formatter(|name, point| {
+            format!("{name}\n{}\n{:.1} dBV", Frequency(point.x), point.y)
+        })
+        .show(ui, |plot_ui| {
+            for (name, color, spectrum) in [
+                ("CH1", Color32::YELLOW, &app.osc_ui_state.spectra[0]),
+                ("CH2", Color32::LIGHT_BLUE, &app.osc_ui_state.spectra[1]),
+            ] {
+                let points = spectrum.points();
+                if !points.is_empty() {
+                    plot_ui.line(Line::new(PlotPoints::from(points)).name(name).color(color));
+                }
+            }
+        });
 }
 
 fn const_grid_lines(grid_input: GridInput) -> Vec<GridMark> {
