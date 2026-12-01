@@ -1,3 +1,7 @@
-# Lets the logged-in user access Owon HDS oscilloscopes without root.
+# Owon HDS oscilloscopes (owowon, owoweb).
 # sudo cp 70-owon-hds.rules /etc/udev/rules.d/ && sudo udevadm control --reload && replug the device
-SUBSYSTEM=="usb", ATTR{idVendor}=="5345", ATTR{idProduct}=="1234", TAG+="uaccess"
+#
+# - uaccess: lets the logged-in user access the device without root
+# - ID_MM_DEVICE_IGNORE: Linux gives the device a serial port (/dev/ttyUSBx), which ModemManager
+#   takes for a modem; its AT commands confuse the oscilloscope until it drops off the bus
+SUBSYSTEM=="usb", ATTR{idVendor}=="5345", ATTR{idProduct}=="1234", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"

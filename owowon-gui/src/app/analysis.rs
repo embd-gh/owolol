@@ -1,65 +1,120 @@
-//! CSV export and FFT of the on-screen samples.
+//! FFT of the on-screen samples (and the CSV export, which lives in the library).
 
-use owowon::{
-    consts::{GRID_DIV_COUNT_HORIZONTAL, GRID_DIV_SIZE, SAMPLES},
-    data::head::{ChannelInfo, DataHeader},
-};
+use owowon::data::head::{Channel, DataHeader};
+pub use owowon::export::{csv, seconds_per_sample, volts, WEIRD_OFFSET};
 use rustfft::{num_complex::Complex, FftPlanner};
-use std::{f64::consts::PI, fmt::Write};
+use std::f64::consts::PI;
 
-/// Sample index that sits at the horizontal center of the screen.
-pub const WEIRD_OFFSET: f64 = GRID_DIV_SIZE * GRID_DIV_COUNT_HORIZONTAL / 2.0 - 1.0;
+/// The lowest and highest sample value the oscilloscope sends; what is beyond is cut off there.
+/// Measured on a HDS272S by moving a channel far down and far up.
+const SCREEN_BOTTOM: f64 = -117.0;
+const SCREEN_TOP: f64 = 116.0;
 
-/// On-screen samples in screen units (25 per grid division).
-pub fn raw_samples(data: &[u8]) -> Vec<f64> {
-    if data.len() != SAMPLES {
-        // two values per sample
-        data.as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&[a, b]| (a as i8 as f64 + b as i8 as f64) / 2.0)
-            .collect()
-    } else {
-        data.iter().map(|&v| v as i8 as f64).collect()
-    }
+/// Whether part of the waveform was beyond the screen and got cut off. Such samples say nothing
+/// about how high the signal really goes, so they cannot predict what a zoom out will show.
+pub fn is_clipped(samples: &[u8]) -> bool {
+    samples
+        .iter()
+        .any(|&v| v as i8 as f64 >= SCREEN_TOP || v as i8 as f64 <= SCREEN_BOTTOM)
 }
 
-pub fn volts(data: &[u8], channel: &ChannelInfo) -> Vec<f64> {
-    let per_unit = channel.scale_per_unit();
-    raw_samples(data)
+/// Where a point of a waveform that was captured with the settings `captured` will be on the
+/// screen (in screen units, `x` from the center) once the settings are `target`: a preview of a
+/// change of scale or position while the oscilloscope still has to deliver the result.
+pub fn preview(
+    [x, y]: [f64; 2],
+    channel: Channel,
+    captured: &DataHeader,
+    target: &DataHeader,
+) -> [f64; 2] {
+    let (from, to) = (captured.channel(channel), target.channel(channel));
+    let moved = [
+        // the trigger point is `h_offset` to the left of the center
+        (x + captured.time_base.h_offset as f64) * captured.time_base.scale.0
+            / target.time_base.scale.0
+            - target.time_base.h_offset as f64,
+        (y - from.offset as f64) * from.scale_per_unit() / to.scale_per_unit() + to.offset as f64,
+    ];
+    // settings that are not known yet (a scale of 0) give no meaningful place
+    if moved == [x, y] || !moved.iter().all(|v| v.is_finite()) {
+        return [x, y];
+    }
+    // the oscilloscope cuts the waveform off at the edge of its screen, so the preview does too
+    [moved[0], moved[1].clamp(SCREEN_BOTTOM, SCREEN_TOP)]
+}
+
+/// Like [`preview`], but `None` where the result is not known. A sample that was cut off at the
+/// edge of the screen only says that the signal is beyond the edge there. As long as the new
+/// settings keep it beyond the edge, that is where it is drawn; if they bring the edge into view,
+/// what the waveform does there is anyone's guess, and a gap is better than a wrong picture.
+pub fn preview_known(
+    [x, y]: [f64; 2],
+    channel: Channel,
+    captured: &DataHeader,
+    target: &DataHeader,
+) -> Option<[f64; 2]> {
+    let moved = preview([x, y], channel, captured, target);
+    let was_cut_off = y >= SCREEN_TOP || y <= SCREEN_BOTTOM;
+    let still_beyond = moved[1] >= SCREEN_TOP || moved[1] <= SCREEN_BOTTOM;
+    (!was_cut_off || still_beyond).then_some(moved)
+}
+
+/// Whether a waveform of `channel` looks different on the screen with the settings `b` than
+/// with `a`: another scale or position, vertically or horizontally.
+pub fn settings_differ(channel: Channel, a: &DataHeader, b: &DataHeader) -> bool {
+    [[0.0, 0.0], [1.0, 1.0]]
         .into_iter()
-        .map(|y| (y - channel.offset as f64) * per_unit)
-        .collect()
+        .any(|point| preview(point, channel, a, b) != point)
 }
 
-pub fn seconds_per_sample(head: &DataHeader) -> f64 {
-    head.time_base.scale.0 / GRID_DIV_SIZE
-}
+/// Average difference, in screen units per sample, up to which samples count as the waveform
+/// that was expected: enough for noise, less than a step of scale or position.
+const EXPLAINED_DIFFERENCE: f64 = 3.0;
 
-/// Columns: time relative to the trigger point, then one voltage column per channel with data.
-pub fn csv(head: &DataHeader, ch1_data: &[u8], ch2_data: &[u8]) -> String {
-    let dt = seconds_per_sample(head);
-    let ch1 = volts(ch1_data, &head.channels[0]);
-    let ch2 = volts(ch2_data, &head.channels[1]);
-
-    let mut out = String::from("time_s");
-    for (name, ch) in [("ch1_v", &ch1), ("ch2_v", &ch2)] {
-        if !ch.is_empty() {
-            let _ = write!(out, ",{name}");
+/// Which of `candidates` are the settings that the samples `new` were most likely taken with.
+///
+/// Right after a change the oscilloscope may report the new settings with a waveform from before,
+/// or a new waveform with the settings from before; drawn with the wrong ones, that is a frame of
+/// the old picture or one that is scaled twice. So each candidate is judged by how well it
+/// explains `new` as the `previous` samples (taken with `previous_settings`) redrawn. If none
+/// does, as with a signal that changes anyway, it is the first candidate: what was reported.
+pub fn likely_settings<'a>(
+    channel: Channel,
+    new: &[u8],
+    previous: &[u8],
+    previous_settings: &DataHeader,
+    candidates: &[&'a DataHeader],
+) -> &'a DataHeader {
+    let mut best = (EXPLAINED_DIFFERENCE, candidates[0]);
+    if new.is_empty() || new.len() != previous.len() {
+        return best.1;
+    }
+    for candidate in candidates {
+        // only a vertical change can be predicted sample by sample
+        if candidate.time_base.scale != previous_settings.time_base.scale
+            || candidate.time_base.h_offset != previous_settings.time_base.h_offset
+        {
+            continue;
+        }
+        let difference = new
+            .iter()
+            .zip(previous)
+            .map(|(&new, &previous)| {
+                let [_, expected] = preview(
+                    [0.0, previous as i8 as f64],
+                    channel,
+                    previous_settings,
+                    candidate,
+                );
+                (new as i8 as f64 - expected).abs()
+            })
+            .sum::<f64>()
+            / new.len() as f64;
+        if difference < best.0 {
+            best = (difference, candidate);
         }
     }
-    out.push('\n');
-
-    for i in 0..ch1.len().max(ch2.len()) {
-        let t = (i as f64 - WEIRD_OFFSET + head.time_base.h_offset as f64) * dt;
-        let _ = write!(out, "{t:e}");
-        for v in [&ch1, &ch2].into_iter().filter_map(|ch| ch.get(i)) {
-            let _ = write!(out, ",{v}");
-        }
-        out.push('\n');
-    }
-
-    out
+    best.1
 }
 
 /// Hann-windowed power spectrum (V² RMS per bin), without the DC bin.
@@ -132,6 +187,164 @@ impl Spectrum {
 mod tests {
     use super::*;
 
+    #[test]
+    fn preview_moves_points_to_where_the_new_settings_put_them() {
+        let mut captured = DataHeader::default();
+        captured.time_base.scale.0 = 1e-3;
+        captured.channels[0].scale.0 = 1.0;
+        captured.channels[0].probe.0 = 1;
+        let ch = Channel::Ch1;
+
+        // unchanged settings: unchanged points
+        assert_eq!(
+            preview([10.0, 20.0], ch, &captured, &captured),
+            [10.0, 20.0]
+        );
+
+        // zooming in 2x horizontally and 2x vertically doubles the distances from the center
+        let mut target = captured;
+        target.time_base.scale.0 = 0.5e-3;
+        target.channels[0].scale.0 = 0.5;
+        assert_eq!(preview([10.0, 20.0], ch, &captured, &target), [20.0, 40.0]);
+
+        // moving the channel up by 25 units and the trigger point 50 units to the left
+        let mut target = captured;
+        target.channels[0].offset = 25;
+        target.time_base.h_offset = 50;
+        assert_eq!(preview([10.0, 20.0], ch, &captured, &target), [-40.0, 45.0]);
+
+        // a zoom keeps the trigger point and the 0 V level where they are
+        captured.time_base.h_offset = 50;
+        captured.channels[0].offset = 25;
+        let mut target = captured;
+        target.time_base.scale.0 = 0.1e-3;
+        target.channels[0].scale.0 = 0.2;
+        assert_eq!(
+            preview([-50.0, 25.0], ch, &captured, &target),
+            [-50.0, 25.0]
+        );
+
+        // what would end up beyond the screen is cut off at its edge, like the oscilloscope does
+        let mut target = captured;
+        target.channels[0].scale.0 = 0.01;
+        assert_eq!(
+            preview([0.0, 125.0], ch, &captured, &target),
+            [0.0, SCREEN_TOP]
+        );
+        assert_eq!(
+            preview([0.0, -125.0], ch, &captured, &target),
+            [0.0, SCREEN_BOTTOM]
+        );
+
+        // a sample that was cut off: known while it stays beyond the edge (unchanged settings,
+        // zooming in), unknown when zooming out brings the edge into view
+        let mut zoomed_in = captured;
+        zoomed_in.channels[0].scale.0 = 0.5;
+        let mut zoomed_out = captured;
+        zoomed_out.channels[0].scale.0 = 2.0;
+        let cut_off = [0.0, SCREEN_TOP];
+        assert_eq!(
+            preview_known(cut_off, ch, &captured, &captured),
+            Some(cut_off)
+        );
+        assert_eq!(
+            preview_known(cut_off, ch, &captured, &zoomed_in),
+            Some(cut_off)
+        );
+        assert_eq!(preview_known(cut_off, ch, &captured, &zoomed_out), None);
+        // a sample inside the screen is always known
+        assert_eq!(
+            preview_known([0.0, 100.0], ch, &captured, &zoomed_out),
+            Some([0.0, 62.5])
+        );
+
+        assert!(is_clipped(&[0, 116, 0]));
+        assert!(is_clipped(&[0, (-117i8) as u8]));
+        assert!(!is_clipped(&[115, 0, (-116i8) as u8]));
+
+        // before the first settings arrive there is nothing to preview
+        let unknown = DataHeader::default();
+        assert_eq!(preview([10.0, 20.0], ch, &unknown, &unknown), [10.0, 20.0]);
+    }
+
+    #[test]
+    fn samples_are_matched_to_the_settings_they_were_taken_with() {
+        let ch = Channel::Ch1;
+        let mut old = DataHeader::default();
+        old.time_base.scale.0 = 1e-3;
+        old.channels[0].scale.0 = 1.0;
+        old.channels[0].probe.0 = 1;
+        let mut new = old;
+        new.channels[0].scale.0 = 0.5;
+        assert!(settings_differ(ch, &old, &new));
+        assert!(!settings_differ(Channel::Ch2, &old, &new));
+
+        // a square wave between 0 and 40 units, with a little noise the second time
+        let before: Vec<u8> = (0..300)
+            .map(|i| if i / 25 % 2 == 0 { 40 } else { 0 })
+            .collect();
+        let same: Vec<u8> = before
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v + (i % 3) as u8)
+            .collect();
+        // what it looks like at half the volts per division
+        let zoomed: Vec<u8> = before.iter().map(|&v| v * 2).collect();
+        let is = |settings: &DataHeader, expected: &DataHeader| {
+            settings.channels[0].scale == expected.channels[0].scale
+        };
+
+        // nothing changed
+        assert!(is(
+            likely_settings(ch, &same, &before, &old, &[&old, &old, &old]),
+            &old
+        ));
+        // new settings reported, but the waveform is still the one from before
+        assert!(is(
+            likely_settings(ch, &same, &before, &old, &[&new, &old, &new]),
+            &old
+        ));
+        // new waveform, but still the settings from before reported: the ones that were sent fit
+        assert!(is(
+            likely_settings(ch, &zoomed, &before, &old, &[&old, &old, &new]),
+            &new
+        ));
+        // new settings and new waveform
+        assert!(is(
+            likely_settings(ch, &zoomed, &before, &old, &[&new, &old, &new]),
+            &new
+        ));
+        // a waveform that nothing explains, or the first one: what was reported
+        let other = vec![7u8; 300];
+        assert!(is(
+            likely_settings(ch, &other, &before, &old, &[&new, &old, &old]),
+            &new
+        ));
+        assert!(is(
+            likely_settings(ch, &zoomed, &[], &old, &[&old, &new, &new]),
+            &old
+        ));
+
+        // a new time base cannot be predicted: unchanged samples are from before, others are new
+        let mut slower = old;
+        slower.time_base.scale.0 = 2e-3;
+        let is_slow = |settings: &DataHeader| settings.time_base.scale == slower.time_base.scale;
+        assert!(!is_slow(likely_settings(
+            ch,
+            &same,
+            &before,
+            &old,
+            &[&slower, &old, &slower]
+        )));
+        assert!(is_slow(likely_settings(
+            ch,
+            &other,
+            &before,
+            &old,
+            &[&slower, &old, &slower]
+        )));
+    }
+
     fn sine(amplitude: f64) -> Vec<f64> {
         // 30 cycles in 300 samples
         (0..300)
@@ -170,22 +383,5 @@ mod tests {
         let peak = peak(&spectrum);
         assert!((peak[0] - 100e3).abs() < 1e-3, "{peak:?}");
         assert!((peak[1] + 3.01).abs() < 0.01, "{peak:?}");
-    }
-
-    #[test]
-    fn csv_has_trigger_relative_time_and_volts_for_enabled_channels() {
-        let mut head = DataHeader::default();
-        head.time_base.scale.0 = 25e-3; // 1 ms per sample
-        head.channels[0].scale.0 = 2.5; // 0.1 V per unit at 1x
-        head.channels[0].probe.0 = 1;
-        let mut ch1 = [0u8; SAMPLES];
-        ch1[149] = 10;
-
-        let csv = csv(&head, &ch1, &[]);
-        let lines: Vec<&str> = csv.lines().collect();
-        assert_eq!(lines.len(), SAMPLES + 1);
-        assert_eq!(lines[0], "time_s,ch1_v");
-        assert_eq!(lines[1], "-1.49e-1,0");
-        assert_eq!(lines[150], "0e0,1");
     }
 }

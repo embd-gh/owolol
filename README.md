@@ -15,8 +15,25 @@ https://github.com/seritools/owowon/assets/5844066/39abd056-9cb6-4d76-b3cf-fb16e
 ## Linux port
 
 This branch replaces the original WinRT/WinUSB communication with [`nusb`](https://crates.io/crates/nusb)
-(pure Rust, cross-platform). It builds and starts on Ubuntu, but has **not been run against a real
-oscilloscope yet**.
+(pure Rust, cross-platform). It has been run on Ubuntu against a HDS272S with firmware V11.1.2:
+connecting, reading settings, the waveform and measurements work. That firmware answers
+measurement and generator queries in a different format than the firmware this program was written
+for; both are understood.
+
+Install the udev rule (see below). Without it, ModemManager takes the oscilloscope for a modem
+whenever it is plugged in and sends it AT commands for a few seconds, which can make it hang and
+switch off.
+
+What to expect with that firmware (V11.1.2):
+
+- It locks up (and switches itself off a little later) when it is polled without pauses, so the
+  program waits 100 ms between exchanges. That gives about 8 waveform updates per second with one
+  channel and about 4 with two, instead of the rates mentioned under Features. One channel at this
+  pace was tested for thousands of updates; two channels less so.
+- Knob changes are shown at once, with a dimmed preview of the waveform, and sent to the
+  oscilloscope when it is ready for them.
+- To see what is exchanged with the device, start the program with the environment variable
+  `OWOWON_TRACE` set; every command and reply is then logged to stderr.
 
 ## Supported devices
 
@@ -68,6 +85,17 @@ mouse wheel over it or by dragging it up/down. For the position knobs, `Ctrl` gi
 
 No oscilloscope at hand? `cargo run -p owowon-gui -- --demo` (or the "Demo" button on the device
 selection screen) shows simulated signals.
+
+## Command line
+
+`owowon-tinker-cli` talks to the oscilloscope without the GUI:
+
+```sh
+cargo run -p owowon-tinker-cli -- '*IDN?'                  # send SCPI commands, print replies
+cargo run -p owowon-tinker-cli -- ':HORIzontal:SCALe 1ms' ':CH1:SCALe?'
+cargo run -p owowon-tinker-cli -- csv > capture.csv        # on-screen waveform as CSV
+cargo run -p owowon-tinker-cli                             # interactive, replies as hex dumps
+```
 
 ## Keyboard Shortcuts
 

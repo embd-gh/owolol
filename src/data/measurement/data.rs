@@ -18,7 +18,7 @@ macro_rules! decl_measurement {
         decl_measurement!($name, $prefix, $unit, $prefix);
     };
     ($name:ident, $prefix:expr, $unit:literal, $disp_prefix:expr) => {
-        #[derive(Debug, Default, PartialEq, DeserializeFromStr)]
+        #[derive(Debug, Default, Clone, PartialEq, DeserializeFromStr)]
         pub struct $name(pub Option<ScaledNumber>);
 
         impl FromStr for $name {
@@ -32,11 +32,12 @@ macro_rules! decl_measurement {
                 if s.ends_with("?\n") || s.ends_with("OFF\n") {
                     Ok(Self(None))
                 } else {
+                    // an unexpected reply is no reason to bring the program down
                     let s = s
                         .strip_suffix(concat!($unit, "\n"))
-                        .expect("not a measurement");
+                        .ok_or("not a measurement")?;
                     Ok(Self(Some(ScaledNumber(
-                        f64::parse_scaled(s).expect("invalid measurement"),
+                        f64::parse_scaled(s).ok_or("invalid measurement")?,
                     ))))
                 }
             }

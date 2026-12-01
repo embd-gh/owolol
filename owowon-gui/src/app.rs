@@ -6,7 +6,7 @@ use self::{
     },
 };
 use crate::{
-    device_run::{DeviceRun, DeviceRunState},
+    device_run::{apply_command, hold_sent_settings, DeviceRun, DeviceRunState},
     optional_sender::OptionalSender,
     selectable_label_full_width::SelectableLabelFullWidth,
 };
@@ -21,9 +21,12 @@ use owowon::{
         measurement::Measurements,
     },
     device::Device,
-    InitialDeviceRunConfig, OscilloscopeMessage, OscilloscopeRunCommand,
+    InitialDeviceRunConfig, OscilloscopeCommand, OscilloscopeMessage, OscilloscopeRunCommand,
 };
-use std::{fmt::Write, time::Duration};
+use std::{
+    fmt::Write,
+    time::{Duration, Instant},
+};
 
 mod analysis;
 mod cmds;
@@ -31,6 +34,14 @@ mod plot;
 mod shortcuts;
 mod side_panel;
 mod utils;
+
+/// How long a waveform that fit on the screen is good for previews of one that does not: the
+/// signal may have changed since.
+pub(crate) const WHOLE_WAVEFORM_MAX_AGE: Duration = Duration::from_secs(30);
+
+/// Settings and waveform normally belong together again within a frame or two after a change.
+/// The limit is for the case that the guess keeps being wrong.
+const MAX_STALE_FRAMES: u8 = 4;
 
 pub(crate) const CH1_COLOR: Color32 = Color32::from_rgb(255, 214, 10);
 pub(crate) const CH2_COLOR: Color32 = Color32::from_rgb(90, 200, 250);
@@ -86,7 +97,15 @@ fn apply_theme(ctx: &Context) {
 
 #[derive(Default)]
 pub struct OscilloscopeUiState {
+    /// the settings as shown: what the oscilloscope reported, with what was just sent on top
     head: DataHeader,
+    /// the settings the samples of each channel were taken with
+    captured_head: [DataHeader; 2],
+    /// how many frames in a row the settings of a channel's samples were not the reported ones
+    stale_frames: [u8; 2],
+    /// The last waveform of each channel that fit on the screen, with its settings and when it
+    /// was taken. A preview is made from it when the current waveform is cut off.
+    whole_waveform: [Option<(DataHeader, Vec<u8>, Instant)>; 2],
     ch1_data: Vec<u8>,
     ch2_data: Vec<u8>,
     spectra: [analysis::Spectrum; 2],
@@ -122,6 +141,7 @@ pub struct OwowonApp {
     ch2_offset_string: String,
     horizontal_offset_string: String,
     trigger_level_string: String,
+    trigger_knob: side_panel::TriggerKnob,
 
     osc_ui_state: OscilloscopeUiState,
 
@@ -130,6 +150,9 @@ pub struct OwowonApp {
     last_export: Option<String>,
     /// the mouse wheel only zooms while the pointer is over the waveform
     plot_hovered: bool,
+    /// Settings sent to the oscilloscope a moment ago. They are shown at once, so that knobs
+    /// respond (and several steps add up) while the oscilloscope still has to catch up.
+    sent_settings: Vec<(Instant, OscilloscopeCommand)>,
     device_run: DeviceRunState,
 
     awg_state: AwgState,
@@ -173,7 +196,7 @@ impl eframe::App for OwowonApp {
             _ => None,
         };
 
-        let command_tx = OptionalSender(command_tx);
+        let command_tx = OptionalSender::new(command_tx);
 
         egui::SidePanel::right("side_panel")
             .resizable(true)
@@ -247,6 +270,13 @@ impl eframe::App for OwowonApp {
 
         if self.device_run.is_running() && !ctx.wants_keyboard_input() {
             self.handle_shortcuts(ctx, &command_tx);
+        }
+
+        for cmd in command_tx.take_sent() {
+            if let OscilloscopeRunCommand::Command(cmd) = cmd {
+                apply_command(&mut self.osc_ui_state.head, cmd);
+                self.sent_settings.push((Instant::now(), cmd));
+            }
         }
     }
 
@@ -408,8 +438,10 @@ impl OwowonApp {
 
                 match channel.try_recv() {
                     Ok(OscilloscopeMessage::Data(data)) => {
+                        let mut target = data.signal_data.header;
+                        hold_sent_settings(&mut target, &mut self.sent_settings, Instant::now());
                         let state = &mut self.osc_ui_state;
-                        update_osc_ui_state(state, data, self.persistent_state.fft_average);
+                        update_osc_ui_state(state, data, target, self.persistent_state.fft_average);
                     }
                     Ok(OscilloscopeMessage::Awg(awg_config)) => {
                         update_awg_state(&mut self.awg_state, awg_config)
@@ -526,35 +558,71 @@ fn save_csv(state: &OscilloscopeUiState) -> String {
         .unwrap_or_default()
         .join(format!("owowon-{secs}.csv"));
 
+    // each channel with the settings its samples were taken with
+    let mut captured = state.captured_head[0];
+    captured.channels[1] = state.captured_head[1].channels[1];
+
     match std::fs::write(
         &path,
-        analysis::csv(&state.head, &state.ch1_data, &state.ch2_data),
+        analysis::csv(&captured, &state.ch1_data, &state.ch2_data),
     ) {
         Ok(()) => format!("saved {}", path.display()),
         Err(e) => format!("could not save {}: {e}", path.display()),
     }
 }
 
+/// `target`: the reported settings with what the UI sent a moment ago on top.
 fn update_osc_ui_state(
     state: &mut OscilloscopeUiState,
     data: owowon::OscilloscopeData,
+    target: DataHeader,
     fft_average: u32,
 ) {
-    state.head = data.signal_data.header;
-    state.ch1_data.clear();
-    if let Some(ch) = data.signal_data.ch0_data {
-        state.ch1_data.extend(ch);
+    let header = data.signal_data.header;
+    state.head = target;
+
+    let new_data = [data.signal_data.ch0_data, data.signal_data.ch1_data];
+    let channels = [
+        (Channel::Ch1, &mut state.ch1_data),
+        (Channel::Ch2, &mut state.ch2_data),
+    ];
+    for ((channel, samples), new) in channels.into_iter().zip(new_data) {
+        let ch = channel as usize;
+        let new = new.as_deref().unwrap_or(&[]);
+
+        // Right after a change, the settings and the waveform the oscilloscope sends do not
+        // always belong together yet, see `likely_settings`.
+        let previous_settings = state.captured_head[ch];
+        let mut likely = *analysis::likely_settings(
+            channel,
+            new,
+            samples,
+            &previous_settings,
+            &[&header, &previous_settings, &target],
+        );
+        if analysis::settings_differ(channel, &likely, &header) {
+            state.stale_frames[ch] += 1;
+            if state.stale_frames[ch] > MAX_STALE_FRAMES {
+                likely = header;
+            }
+        } else {
+            state.stale_frames[ch] = 0;
+        }
+        state.captured_head[ch] = likely;
+
+        samples.clear();
+        samples.extend_from_slice(new);
+        if !samples.is_empty() && !analysis::is_clipped(samples) {
+            state.whole_waveform[ch] = Some((likely, samples.clone(), Instant::now()));
+        }
+        let captured = &state.captured_head[ch];
+        state.spectra[ch].add_frame(
+            &analysis::volts(samples, &captured.channels[ch]),
+            analysis::seconds_per_sample(captured),
+            fft_average,
+        );
     }
-    state.ch2_data.clear();
-    if let Some(ch) = data.signal_data.ch1_data {
-        state.ch2_data.extend(ch);
-    }
-    let dt = analysis::seconds_per_sample(&state.head);
-    let channel_data = [&state.ch1_data, &state.ch2_data];
-    for (i, spectrum) in state.spectra.iter_mut().enumerate() {
-        let volts = analysis::volts(channel_data[i], &state.head.channels[i]);
-        spectrum.add_frame(&volts, dt, fft_average);
-    }
+
     state.measurements = data.measurements;
     state.acquisition_duration = data.acquisition_duration
 }

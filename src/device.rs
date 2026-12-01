@@ -12,7 +12,7 @@ use nusb::{
     transfer::{Buffer, Bulk, EndpointDirection, In, Out, TransferError},
     DeviceInfo, Endpoint, Interface, MaybeFuture,
 };
-use snafu::{Location, OptionExt, ResultExt, Snafu};
+use snafu::{ensure, Location, OptionExt, ResultExt, Snafu};
 use std::{
     io::Write,
     str::{from_utf8, Utf8Error},
@@ -31,11 +31,21 @@ const EP_OUT: u8 = 0x01;
 
 pub const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_PAUSE: Duration = Duration::from_millis(10);
+const MEASUREMENTS_PER_CHANNEL: usize = 6;
+/// The newer firmware (see [`is_new_firmware`]) locks up when it is polled back to back. In tests on
+/// a HDS272S with V11.1.2 it stopped accepting commands after 100 to 550 frames at full speed, with
+/// or without setting changes. With this pause after each frame of one channel (the waveform and
+/// settings queries sent together) it survived 4900 frames; a second channel read right behind
+/// them locked it up again, so there is a pause before that query and before a measurement too.
+const NEW_FIRMWARE_PAUSE: Duration = Duration::from_millis(100);
+const REPEATED_COMMAND_WINDOW: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Snafu)]
 pub enum FromUsbDeviceError {
     #[snafu(display("device not found (unplugged, or moved to another USB port?)"))]
     NotFound,
+    #[snafu(display("the oscilloscope is in use by another program"))]
+    InUse,
     #[snafu(context(false))]
     Usb { source: UsbError },
 }
@@ -50,7 +60,7 @@ impl From<nusb::Error> for FromUsbDeviceError {
 }
 
 #[derive(Debug, Snafu)]
-#[snafu(context(false))]
+#[snafu(context(false), display("USB error: {source}"))]
 pub struct UsbError {
     #[snafu(implicit)]
     location: Location,
@@ -61,6 +71,21 @@ fn matching_devices() -> Result<impl Iterator<Item = DeviceInfo>, UsbError> {
     Ok(nusb::list_devices()
         .wait()?
         .filter(|d| d.vendor_id() == VID && d.product_id() == PID))
+}
+
+/// Name of the kernel driver that holds the interface of the oscilloscope, on Linux.
+/// `usbfs` means another program like this one.
+#[cfg(target_os = "linux")]
+fn bound_driver(info: &DeviceInfo) -> Option<String> {
+    let device = info.sysfs_path();
+    let interface = format!("{}:1.0", device.file_name()?.to_str()?);
+    let driver = std::fs::read_link(device.join(interface).join("driver")).ok()?;
+    Some(driver.file_name()?.to_str()?.to_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bound_driver(_: &DeviceInfo) -> Option<String> {
+    None
 }
 
 /// Bus + port path (like sysfs, e.g. `1-2.3`): stays the same across replugs into the same port.
@@ -96,7 +121,20 @@ impl Device {
     }
 
     fn open(info: DeviceInfo) -> Result<Self, FromUsbDeviceError> {
-        let interface = info.open().wait()?.detach_and_claim_interface(0).wait()?;
+        let driver = bound_driver(&info);
+        // detaching would take the device away from that program
+        ensure!(driver.as_deref() != Some("usbfs"), InUseSnafu);
+
+        let device = info.open().wait()?;
+        // Linux binds its `usb_serial_simple` driver to the device (/dev/ttyUSBx). Detach it for
+        // good: if it came back after every session, as with `detach_and_claim_interface`,
+        // ModemManager would probe the new serial port each time, and its AT commands confuse the
+        // oscilloscope until it drops off the bus.
+        if driver.is_some() {
+            let _ = device.detach_kernel_driver(0);
+        }
+        let interface = device.claim_interface(0).wait()?;
+
         Ok(Self { interface })
     }
 
@@ -106,6 +144,7 @@ impl Device {
             w: self.interface.endpoint(EP_OUT)?,
             unread: Vec::new(),
             last_write: Instant::now(),
+            new_firmware: false,
         })
     }
 }
@@ -116,6 +155,44 @@ pub struct Io {
     /// received bytes that did not fit into the caller's buffer yet
     unread: Vec<u8>,
     last_write: Instant,
+    /// see [`is_new_firmware`]
+    new_firmware: bool,
+}
+
+/// Whether this is firmware like V11.1.2 on a HDS272S rather than like 1.5.1 on a HDS2102S, which
+/// this program was written for. Which version in between changed things is a guess. The newer one
+/// - reports the vertical scales with the probe attenuation applied (at 10X, "1.00 V" is 1 V per
+///   division on the screen),
+/// - locks up when polled without a pause, see [`NEW_FIRMWARE_PAUSE`].
+///
+/// `idn` is the reply to `*IDN?`.
+fn is_new_firmware(idn: &str) -> bool {
+    idn.trim()
+        .rsplit(',')
+        .next()
+        .and_then(|version| version.trim_start_matches(['V', 'v']).split('.').next())
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_some_and(|major| major >= 2)
+}
+
+/// With the environment variable `OWOWON_TRACE` set, every command and reply is logged to stderr
+/// with the time since the start, to find out what a device chokes on.
+fn trace(what: &str, data: &[u8]) {
+    static START: std::sync::LazyLock<Option<std::time::Instant>> =
+        std::sync::LazyLock::new(|| {
+            std::env::var_os("OWOWON_TRACE").map(|_| std::time::Instant::now())
+        });
+    if let Some(start) = *START {
+        let text: String = String::from_utf8_lossy(&data[..data.len().min(60)])
+            .chars()
+            .map(|c| if c.is_control() { '.' } else { c })
+            .collect();
+        eprintln!(
+            "{:9.3} {what} {:4} bytes: {text}",
+            start.elapsed().as_secs_f64(),
+            data.len()
+        );
+    }
 }
 
 /// A previous call that timed out (its future got dropped) leaves its transfer queued.
@@ -136,6 +213,65 @@ fn take_unread<'a>(unread: &mut Vec<u8>, buf: &'a mut [u8]) -> &'a mut [u8] {
 }
 
 impl Io {
+    /// Start of a session: drops stale replies, gets the connection in step if needed, and finds
+    /// out which firmware this is.
+    pub async fn init(&mut self) -> Result<(), IoError> {
+        let buf = &mut [0u8; 256];
+        let mut attempt = 1;
+        let idn = loop {
+            self.drain().await;
+            self.send(b"*IDN?").await?;
+            match self.recv_within(Duration::from_secs(1), buf).await {
+                Ok(idn) => break String::from_utf8_lossy(idn).into_owned(),
+                Err(e) if attempt == 3 => return Err(e),
+                Err(_) => attempt += 1,
+            }
+
+            // No answer. Detaching Linux's serial driver resets the data toggles on the host
+            // only, and if that driver exchanged data before (ModemManager probing the port),
+            // the device now silently drops every transfer. Clearing the halt feature resets the
+            // toggles on both sides. Only as a last resort though: the firmware (HDS272S,
+            // V11.1.2) answers it by sending old or garbage data, and was seen to lock up on it.
+            self.r.clear_halt().wait().map_err(UsbError::from)?;
+            self.w.clear_halt().wait().map_err(UsbError::from)?;
+        };
+        self.new_firmware = is_new_firmware(&idn);
+        Ok(())
+    }
+
+    /// The pause the newer firmware needs between exchanges, see [`NEW_FIRMWARE_PAUSE`].
+    async fn breather(&self) {
+        if self.new_firmware {
+            tokio::time::sleep(NEW_FIRMWARE_PAUSE).await;
+        }
+    }
+
+    /// Throws away replies to queries of an earlier session that was cut off, which would
+    /// otherwise be taken for the replies to the next queries.
+    pub async fn drain(&mut self) {
+        let buf = &mut [0u8; 8 * 1024];
+        while self
+            .recv_within(Duration::from_millis(100), buf)
+            .await
+            .is_ok()
+        {}
+    }
+
+    async fn recv_within<'a>(
+        &mut self,
+        limit: Duration,
+        buf: &'a mut [u8],
+    ) -> Result<&'a mut [u8], IoError> {
+        let result = timeout(limit, self.raw_recv(buf)).await;
+        if result.is_err() {
+            trace(&format!("<- nothing within {limit:?}"), &[]);
+            // Stop the read that timed out now. Left waiting, it would catch the next reply, and
+            // that reply would be thrown away when the read is cancelled before the next one.
+            cancel_pending(&mut self.r).await;
+        }
+        result?
+    }
+
     pub async fn send(&mut self, command: &[u8]) -> Result<(), IoError> {
         timeout(IO_TIMEOUT, self.raw_send(command)).await?
     }
@@ -156,7 +292,7 @@ impl Io {
     }
 
     pub async fn recv<'a>(&mut self, buf: &'a mut [u8]) -> Result<&'a mut [u8], IoError> {
-        timeout(IO_TIMEOUT, self.raw_recv(buf)).await?
+        self.recv_within(IO_TIMEOUT, buf).await
     }
 
     pub async fn send_with_output<'b>(
@@ -177,7 +313,11 @@ impl Io {
             self.r
                 .submit(Buffer::new(buf.len().max(1).div_ceil(mps) * mps));
             let completion = self.r.next_complete().await;
+            if let Err(e) = completion.status {
+                trace(&format!("<- FAILED ({e})"), &[]);
+            }
             completion.status?;
+            trace("<-", &completion.buffer[..completion.actual_len]);
             self.unread
                 .extend_from_slice(&completion.buffer[..completion.actual_len]);
         }
@@ -190,7 +330,18 @@ impl Io {
 
         self.last_write = Instant::now();
         self.w.submit(command.to_vec().into());
-        let status = self.w.next_complete().await.status;
+        // An oscilloscope that locked up never takes the command. Without a limit this would wait
+        // forever, and the program would look connected to a frozen device.
+        let Ok(completion) = timeout(IO_TIMEOUT, self.w.next_complete()).await else {
+            trace(&format!("-> not accepted within {IO_TIMEOUT:?}"), command);
+            cancel_pending(&mut self.w).await;
+            return Err(IoError::NotAccepted);
+        };
+        let status = completion.status;
+        match status {
+            Ok(()) => trace("->", command),
+            Err(e) => trace(&format!("-> FAILED ({e})"), command),
+        }
         if status == Err(TransferError::Stall) {
             // the Windows version used `UsbWriteOptions::AutoClearStall`
             let _ = self.w.clear_halt().wait();
@@ -220,10 +371,58 @@ pub enum IoError {
     Io { source: std::io::Error },
     #[snafu(context(false))]
     Timeout { source: Elapsed },
+    #[snafu(display("the oscilloscope does not accept commands any more"))]
+    NotAccepted,
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn newer_firmware_is_recognised_by_its_version() {
+        assert!(super::is_new_firmware("OWON,HDS272S,26380156,V11.1.2\n"));
+        assert!(!super::is_new_firmware("OWON,HDS2102S,2139001,V1.5.1"));
+        assert!(!super::is_new_firmware("something else"));
+    }
+
+    #[test]
+    fn only_the_last_command_for_each_setting_is_kept() {
+        use crate::{
+            data::{
+                head::Channel,
+                units::{Time, Voltage},
+            },
+            OscilloscopeCommand::*,
+            OscilloscopeRunCommand, OscilloscopeRunSetting,
+        };
+
+        let kept = super::last_of_each_setting(vec![
+            SetTimeScale(Time(5e-6)).into(),
+            SetChannelVScale(Channel::Ch1, Voltage(1.0)).into(),
+            OscilloscopeRunSetting::ReadAwgConfig.into(),
+            SetTimeScale(Time(2e-6)).into(),
+            SetChannelVScale(Channel::Ch2, Voltage(2.0)).into(),
+            OscilloscopeRunSetting::ReadAwgConfig.into(),
+            SetTimeScale(Time(1e-6)).into(),
+        ]);
+        let kept: Vec<String> = kept.iter().map(|cmd| format!("{cmd:?}")).collect();
+        let expected: Vec<OscilloscopeRunCommand> = vec![
+            SetChannelVScale(Channel::Ch1, Voltage(1.0)).into(),
+            OscilloscopeRunSetting::ReadAwgConfig.into(),
+            SetChannelVScale(Channel::Ch2, Voltage(2.0)).into(),
+            OscilloscopeRunSetting::ReadAwgConfig.into(),
+            SetTimeScale(Time(1e-6)).into(),
+        ];
+        let expected: Vec<String> = expected.iter().map(|cmd| format!("{cmd:?}")).collect();
+        assert_eq!(kept, expected);
+    }
+
+    #[test]
+    fn generator_values_of_old_and_new_firmware() {
+        assert_eq!(super::awg_value("4.000000e+03\n", 1e6), Ok(4000.0));
+        assert_eq!(super::awg_value("4000000000", 1e6), Ok(4000.0));
+        assert!(super::awg_value("SINe", 1e6).is_err());
+    }
+
     #[test]
     fn take_unread_keeps_the_rest_for_the_next_read() {
         let mut unread = vec![1, 2, 3];
@@ -237,27 +436,45 @@ mod tests {
 pub async fn run_device_loop(
     device: Device,
     message_tx: mpsc::Sender<OscilloscopeMessage>,
-    mut commands_rx: mpsc::Receiver<OscilloscopeRunCommand>,
+    mut commands_rx: mpsc::UnboundedReceiver<OscilloscopeRunCommand>,
     initial_config: InitialDeviceRunConfig,
     mut notify_updated: impl FnMut(),
 ) -> Result<(), RunError> {
     let mut io = device.raw_io().context(IoOpenSnafu)?;
+    io.init().await.context(InitSnafu)?;
 
+    let mut measurements = [Measurements::default(), Measurements::default()];
+    let mut next_measurement = 0;
+    let mut last_command: Option<(String, Instant)> = None;
     let mut ch0_enabled = true;
     let mut ch1_enabled = true;
     let mut measurements_enabled = initial_config.measurements_enabled;
 
     'main: loop {
-        'commands: loop {
-            let cmd = match commands_rx.try_recv() {
+        let mut pending = Vec::new();
+        loop {
+            match commands_rx.try_recv() {
                 Err(TryRecvError::Disconnected) => break 'main,
-                Err(TryRecvError::Empty) => break 'commands,
-                Ok(cmd) => cmd,
-            };
+                Err(TryRecvError::Empty) => break,
+                Ok(cmd) => pending.push(cmd),
+            }
+        }
 
+        for cmd in last_of_each_setting(pending) {
             match cmd {
                 OscilloscopeRunCommand::Command(c) => {
-                    send_command(c, &mut io).await?;
+                    // The UI works out each knob step from the settings it saw last, so a few
+                    // quick steps arrive as the same command several times. Every setting change
+                    // is a chance for the firmware to lock up (seen on a HDS272S with V11.1.2
+                    // while changing the time base quickly), so don't repeat one for nothing.
+                    let text = format!("{c:?}");
+                    let repeated = last_command.as_ref().is_some_and(|(last, at)| {
+                        *last == text && at.elapsed() < REPEATED_COMMAND_WINDOW
+                    });
+                    last_command = Some((text, Instant::now()));
+                    if !repeated {
+                        send_command(c, &mut io).await?;
+                    }
                 }
                 OscilloscopeRunCommand::RunSetting(setting) => match setting {
                     OscilloscopeRunSetting::SetMeasurementsEnabled(measurements) => {
@@ -295,27 +512,34 @@ pub async fn run_device_loop(
         ch1_enabled = signal_data.header.channels[1].display == ChannelDisplay::On;
 
         let measurements = if measurements_enabled {
-            let ch0_measurements = if measurements_enabled && ch0_enabled {
-                get_measurements(&mut io, Channel::Ch1)
-                    .await
-                    .context(AcquireMeasurementSnafu {
-                        channel: Channel::Ch1,
-                    })?
-            } else {
-                Default::default()
-            };
-
-            let ch1_measurements = if measurements_enabled && ch1_enabled {
-                get_measurements(&mut io, Channel::Ch2)
-                    .await
-                    .context(AcquireMeasurementSnafu {
-                        channel: Channel::Ch2,
-                    })?
-            } else {
-                Default::default()
-            };
-
-            Some([ch0_measurements, ch1_measurements])
+            // Every value is a query of its own, 12 for two channels. Reading them all for each
+            // frame would slow the waveform down several times (and the newer firmware cannot
+            // take such a burst, see `NEW_FIRMWARE_PAUSE`), so each frame reads one value,
+            // taking turns.
+            let enabled = [ch0_enabled, ch1_enabled];
+            for _ in 0..2 {
+                let ch = next_measurement / MEASUREMENTS_PER_CHANNEL;
+                if enabled[ch] {
+                    break;
+                }
+                measurements[ch] = Measurements::default();
+                next_measurement = (ch + 1) % 2 * MEASUREMENTS_PER_CHANNEL;
+            }
+            let ch = next_measurement / MEASUREMENTS_PER_CHANNEL;
+            if enabled[ch] {
+                let channel = [Channel::Ch1, Channel::Ch2][ch];
+                io.breather().await;
+                get_measurement(
+                    &mut io,
+                    channel,
+                    next_measurement % MEASUREMENTS_PER_CHANNEL,
+                    &mut measurements[ch],
+                )
+                .await
+                .context(AcquireMeasurementSnafu { channel })?;
+                next_measurement = (next_measurement + 1) % (2 * MEASUREMENTS_PER_CHANNEL);
+            }
+            Some(measurements.clone())
         } else {
             None
         };
@@ -336,9 +560,40 @@ pub async fn run_device_loop(
         {
             break 'main;
         }
+
+        io.breather().await;
     }
 
     Ok(())
+}
+
+/// Of the commands that queued up, keeps the last one for each setting (in the original order):
+/// the earlier ones would be overwritten right away.
+fn last_of_each_setting(commands: Vec<OscilloscopeRunCommand>) -> Vec<OscilloscopeRunCommand> {
+    use OscilloscopeCommand::*;
+
+    let setting = |cmd: &OscilloscopeRunCommand| match cmd {
+        OscilloscopeRunCommand::Command(c) => Some((
+            std::mem::discriminant(c),
+            match c {
+                SetChannelDisplay(ch, _)
+                | SetChannelVOffset(ch, _)
+                | SetChannelVScale(ch, _)
+                | SetChannelCoupling(ch, _)
+                | SetChannelAttenuation(ch, _) => Some(*ch),
+                _ => None,
+            },
+        )),
+        OscilloscopeRunCommand::RunSetting(_) => None,
+    };
+
+    let keys: Vec<_> = commands.iter().map(setting).collect();
+    commands
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| keys[*i].is_none() || !keys[i + 1..].contains(&keys[*i]))
+        .map(|(_, cmd)| cmd)
+        .collect()
 }
 
 async fn send_command(cmd: OscilloscopeCommand, io: &mut Io) -> Result<(), RunError> {
@@ -465,36 +720,30 @@ async fn read_awg_config(io: &mut Io) -> Result<AwgConfig, ReadAwgConfigError> {
         frequency: {
             let freq = io.send_with_output(b":FUNC:FREQ?", buf).await?;
             // BUG: frequency readout is micro-Hz for some reason
-            Frequency(
-                from_utf8(freq)?
-                    .trim()
-                    .parse::<f64>()
-                    .context(ParseFrequencySnafu)?
-                    / 1e6,
-            )
+            Frequency(awg_value(from_utf8(freq)?, 1e6).context(ParseFrequencySnafu)?)
         },
         amplitude: {
             let volt = io.send_with_output(b":FUNC:AMPL?", buf).await?;
             // BUG: amplitude readout is millivolt for some reason
-            Voltage(
-                from_utf8(volt)?
-                    .trim()
-                    .parse::<f64>()
-                    .context(ParseAmplitudeSnafu)?
-                    / 1e3,
-            )
+            Voltage(awg_value(from_utf8(volt)?, 1e3).context(ParseAmplitudeSnafu)?)
         },
         offset: {
             let volt = io.send_with_output(b":FUNC:OFFS?", buf).await?;
             // BUG: offset readout is millivolt for some reason
-            Voltage(
-                from_utf8(volt)?
-                    .trim()
-                    .parse::<f64>()
-                    .context(ParseOffsetSnafu)?
-                    / 1e3,
-            )
+            Voltage(awg_value(from_utf8(volt)?, 1e3).context(ParseOffsetSnafu)?)
         },
+    })
+}
+
+/// A generator value in base units. Older firmware reads it out too big by `old_firmware_factor`;
+/// newer firmware (seen on a HDS272S with V11.1.2) is right, and writes it like `4.000000e+03`.
+fn awg_value(reply: &str, old_firmware_factor: f64) -> Result<f64, std::num::ParseFloatError> {
+    let reply = reply.trim();
+    let value = reply.parse::<f64>()?;
+    Ok(if reply.contains(['e', 'E']) {
+        value
+    } else {
+        value / old_firmware_factor
     })
 }
 
@@ -513,7 +762,8 @@ async fn set_awg_config(io: &mut Io, config: AwgConfig) -> Result<(), SetAwgConf
     Ok(())
 }
 
-async fn get_signal(
+/// Reads the on-screen samples of the given channels, and the current settings.
+pub async fn get_signal(
     io: &mut Io,
     ch0_enabled: bool,
     ch1_enabled: bool,
@@ -547,7 +797,7 @@ async fn get_signal(
         .recv(buf)
         .await
         .context(RecvSignalSnafu { read_number: 1 })?;
-    let (header, ch_data): (DataHeader, _) = if should_read_data {
+    let (mut header, ch_data): (DataHeader, _) = if should_read_data {
         let read2 = io
             .recv(buf2)
             .await
@@ -569,6 +819,13 @@ async fn get_signal(
         )
     };
 
+    if io.new_firmware {
+        // the rest of the program expects the scales without the probe attenuation
+        for channel in &mut header.channels {
+            channel.scale.0 /= channel.probe.0 as f64;
+        }
+    }
+
     let ch_vec = ch_data.map(|d| {
         let mut ch_vec = ArrayVec::new();
         ch_vec.extend(d[4..].iter().copied());
@@ -576,6 +833,7 @@ async fn get_signal(
     });
 
     let ch_vec_2 = if should_read_data && ch1_enabled {
+        io.breather().await;
         io.raw_send_nowait(b":DATa:WAVe:SCReen:CH2?")
             .await
             .context(SendSignalCmdSnafu {
@@ -607,27 +865,33 @@ async fn get_signal(
     })
 }
 
-async fn get_measurements(
+/// Reads measurement number `index` of [`Measurements::channel_to_measurement_commands`].
+async fn get_measurement(
     io: &mut Io,
     ch: Channel,
-) -> Result<Measurements, AcquireMeasurementError> {
-    let commands = Measurements::channel_to_measurement_commands(ch);
-
-    let mut measurements = Measurements::default();
+    index: usize,
+    measurements: &mut Measurements,
+) -> Result<(), AcquireMeasurementError> {
     let buf = &mut [0u8; 64];
-    for cmd in commands {
-        io.raw_send_nowait(cmd).await?;
-        let read = io.recv(buf).await?;
-        measurements.with_parsed(std::str::from_utf8(read)?);
+    io.raw_send_nowait(Measurements::channel_to_measurement_commands(ch)[index])
+        .await?;
+    let read = io.recv(buf).await?;
+    let text = std::str::from_utf8(read)?;
+    match text.trim().parse() {
+        Ok(value) => measurements.with_plain(index, value),
+        Err(_) => measurements.with_parsed(text),
     }
 
-    Ok(measurements)
+    Ok(())
 }
 
 #[derive(Debug, Snafu)]
 pub enum RunError {
     IoOpen {
         source: UsbError,
+    },
+    Init {
+        source: IoError,
     },
     #[snafu(context(false))]
     SendCommand {

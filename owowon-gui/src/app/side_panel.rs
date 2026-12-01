@@ -34,6 +34,28 @@ const POSITION_TURNS_PER_DIV: f32 = 0.25;
 /// One trigger level step is only 1/25 division, so this knob turns faster to show it
 const LEVEL_TURNS_PER_DIV: f32 = 1.0;
 
+/// How far the trigger level knob is drawn turned. The level is a voltage, but its steps are a
+/// fraction of a division, so the rotation cannot simply follow the value: changing the scale of
+/// the channel would spin the knob while the level stays the same.
+#[derive(Default)]
+pub struct TriggerKnob {
+    turns: f32,
+    /// level and volts per division when last looked at
+    seen: Option<(f64, f64)>,
+}
+
+impl TriggerKnob {
+    /// Turns the knob by as much as the level changed, unless the scale changed as well.
+    fn follow(&mut self, level: f64, volts_per_div: f64) {
+        if let Some((seen_level, seen_scale)) = self.seen {
+            if seen_scale == volts_per_div && volts_per_div > 0.0 {
+                self.turns += ((level - seen_level) / volts_per_div) as f32 * LEVEL_TURNS_PER_DIV;
+            }
+        }
+        self.seen = Some((level, volts_per_div));
+    }
+}
+
 type Commands = OptionalSender<OscilloscopeRunCommand>;
 
 pub(crate) fn ui(app: &mut OwowonApp, ui: &mut Ui, command_tx: &Commands) {
@@ -106,6 +128,7 @@ pub(crate) fn ui(app: &mut OwowonApp, ui: &mut Ui, command_tx: &Commands) {
                 ui,
                 head,
                 &mut app.trigger_level_string,
+                &mut app.trigger_knob,
                 modifiers,
                 command_tx,
             )
@@ -363,7 +386,7 @@ fn probe_ui(ui: &mut Ui, ch: &ChannelInfo, command_tx: &Commands) {
         })
         .on_hover_text("Probe attenuation");
     if index != selected {
-        let _ = command_tx.blocking_send(OscilloscopeCommand::SetChannelAttenuation(
+        command_tx.send(OscilloscopeCommand::SetChannelAttenuation(
             ch.channel,
             PROBE_ATTENUATIONS[index],
         ));
@@ -374,20 +397,19 @@ fn trigger_ui(
     ui: &mut Ui,
     head: &DataHeader,
     trigger_level_string: &mut String,
+    knob: &mut TriggerKnob,
     modifiers: Modifiers,
     command_tx: &Commands,
 ) {
     let trigger = &head.trigger.items;
+    knob.follow(
+        trigger.level.0,
+        head.channel(trigger.channel).scale_attenuated().0,
+    );
 
     ui.columns(2, |cols| {
         let ui = &mut cols[0];
-        let level_divs = trigger.level.0 / head.channel(trigger.channel).scale_attenuated().0;
-        let steps = Knob::endless(
-            "Level",
-            level_divs as f32 * LEVEL_TURNS_PER_DIV,
-            TRIGGER_COLOR,
-        )
-        .show(ui);
+        let steps = Knob::endless("Level", knob.turns, TRIGGER_COLOR).show(ui);
         if steps != 0 {
             command_tx.set_trigger_level(calc_new_trigger_level(head, modifiers, steps as i64));
         }
@@ -586,4 +608,26 @@ fn parse_awg_voltage(config: &mut Voltage, string: &mut String, default: Voltage
     };
     string.clear();
     let _ = write!(string, "{val}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trigger_knob_turns_with_the_level_but_not_with_the_scale() {
+        let mut knob = TriggerKnob::default();
+        knob.follow(1.0, 2.0);
+        assert_eq!(knob.turns, 0.0);
+        // the level goes up by half a division
+        knob.follow(2.0, 2.0);
+        assert_eq!(knob.turns, 0.5 * LEVEL_TURNS_PER_DIV);
+        // zooming in on the channel leaves the knob alone, even if the oscilloscope lowers the level
+        knob.follow(2.0, 1.0);
+        knob.follow(1.5, 0.5);
+        assert_eq!(knob.turns, 0.5 * LEVEL_TURNS_PER_DIV);
+        // and it turns again from there
+        knob.follow(1.0, 0.5);
+        assert_eq!(knob.turns, -0.5 * LEVEL_TURNS_PER_DIV);
+    }
 }

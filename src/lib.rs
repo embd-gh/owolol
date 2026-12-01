@@ -13,9 +13,10 @@ use std::time::Duration;
 pub mod consts;
 pub mod data;
 pub mod device;
+pub mod export;
 pub mod scaled_number;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum OscilloscopeRunCommand {
     Command(OscilloscopeCommand),
     RunSetting(OscilloscopeRunSetting),
@@ -32,7 +33,7 @@ impl From<OscilloscopeRunSetting> for OscilloscopeRunCommand {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum OscilloscopeCommand {
     SetHorizontalOffset(f64),
     SetChannelDisplay(Channel, ChannelDisplay),
@@ -51,7 +52,7 @@ pub enum OscilloscopeCommand {
     Auto,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum OscilloscopeRunSetting {
     SetMeasurementsEnabled(bool),
     ReadAwgConfig,

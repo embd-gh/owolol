@@ -14,7 +14,11 @@ use owowon::{
     InitialDeviceRunConfig, OscilloscopeCommand, OscilloscopeData, OscilloscopeMessage,
     OscilloscopeRunCommand, OscilloscopeRunSetting, SignalData,
 };
-use std::{f64::consts::TAU, thread, time::Duration};
+use std::{
+    f64::consts::TAU,
+    thread,
+    time::{Duration, Instant},
+};
 use tokio::{
     sync::mpsc::{self, error::TryRecvError},
     task::LocalSet,
@@ -52,11 +56,18 @@ impl DeviceRunState {
         match self {
             DeviceRunState::Stopped => {}
             DeviceRunState::Running(run) => {
-                let thread = run.data_thread.take().unwrap();
-                // dropping the run, including the channels, causing the other thread to exit
-                // eventually
+                // Dropping the run, including the channels, makes the other thread exit after the
+                // frame it is in. Give it the time for that: an oscilloscope that is left with a
+                // reply nobody reads locks up (seen on a HDS272S when the program was killed in
+                // the middle of a frame). Don't wait longer though, or a device that stopped
+                // answering would freeze the window until its timeout.
+                let thread = run.data_thread.take();
                 *self = DeviceRunState::Stopped;
-                thread.join().unwrap().unwrap();
+                let give_up = Instant::now() + Duration::from_millis(1500);
+                while thread.as_ref().is_some_and(|t| !t.is_finished()) && Instant::now() < give_up
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
             }
             DeviceRunState::Error(_) => {}
         }
@@ -67,7 +78,7 @@ impl DeviceRunState {
 pub struct DeviceRun {
     data_thread: Option<thread::JoinHandle<Result<(), RunError>>>,
     message_rx: mpsc::Receiver<OscilloscopeMessage>,
-    command_tx: mpsc::Sender<OscilloscopeRunCommand>,
+    command_tx: mpsc::UnboundedSender<OscilloscopeRunCommand>,
 }
 
 impl DeviceRun {
@@ -78,7 +89,7 @@ impl DeviceRun {
             .unwrap();
 
         let (message_tx, message_rx) = mpsc::channel(32);
-        let (command_tx, command_rx) = mpsc::channel(32);
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
 
         let egui_ctx = egui_ctx.clone();
         let data_thread = thread::Builder::new()
@@ -97,7 +108,7 @@ impl DeviceRun {
             })
             .unwrap();
 
-        let _ = command_tx.blocking_send(OscilloscopeRunCommand::RunSetting(
+        let _ = command_tx.send(OscilloscopeRunCommand::RunSetting(
             owowon::OscilloscopeRunSetting::ReadAwgConfig,
         ));
 
@@ -112,7 +123,7 @@ impl DeviceRun {
     /// device. It follows the scale, offset and display settings, but does not trigger.
     pub fn demo(egui_ctx: &Context) -> Self {
         let (message_tx, message_rx) = mpsc::channel(32);
-        let (command_tx, mut command_rx) = mpsc::channel(32);
+        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
 
         let egui_ctx = egui_ctx.clone();
         let data_thread = thread::Builder::new()
@@ -130,7 +141,9 @@ impl DeviceRun {
                 loop {
                     loop {
                         match command_rx.try_recv() {
-                            Ok(OscilloscopeRunCommand::Command(cmd)) => demo_apply(&mut head, cmd),
+                            Ok(OscilloscopeRunCommand::Command(cmd)) => {
+                                apply_command(&mut head, cmd)
+                            }
                             Ok(OscilloscopeRunCommand::RunSetting(
                                 OscilloscopeRunSetting::SetMeasurementsEnabled(enabled),
                             )) => measurements_enabled = enabled,
@@ -193,7 +206,7 @@ impl DeviceRun {
         self.data_thread.take().map(|t| t.join().unwrap())
     }
 
-    pub fn command_channel(&self) -> &mpsc::Sender<OscilloscopeRunCommand> {
+    pub fn command_channel(&self) -> &mpsc::UnboundedSender<OscilloscopeRunCommand> {
         &self.command_tx
     }
 
@@ -269,7 +282,9 @@ fn demo_measurements(signal: &DemoSignal) -> Measurements {
     }
 }
 
-fn demo_apply(head: &mut DataHeader, cmd: OscilloscopeCommand) {
+/// What a command does to the settings. Used by the demo device, and by the UI to show a change
+/// right away instead of when the oscilloscope reports it.
+pub fn apply_command(head: &mut DataHeader, cmd: OscilloscopeCommand) {
     use OscilloscopeCommand::*;
 
     let trigger = &mut head.trigger.items;
@@ -299,9 +314,53 @@ fn demo_apply(head: &mut DataHeader, cmd: OscilloscopeCommand) {
     }
 }
 
+/// How long the UI keeps showing a setting it sent, however the oscilloscope reports it. Long enough
+/// for the command to get there and take effect; after that the oscilloscope has the last word
+/// (it may have refused the value).
+const HOLD_SENT_SETTINGS: Duration = Duration::from_millis(1500);
+
+/// Puts the settings the UI sent recently back on top of what the oscilloscope just reported, and
+/// forgets the ones that are older than [`HOLD_SENT_SETTINGS`].
+pub fn hold_sent_settings(
+    head: &mut DataHeader,
+    sent: &mut Vec<(Instant, OscilloscopeCommand)>,
+    now: Instant,
+) {
+    sent.retain(|(at, _)| now.duration_since(*at) < HOLD_SENT_SETTINGS);
+    for (_, cmd) in sent.iter() {
+        apply_command(head, *cmd);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sent_setting_is_shown_until_the_oscilloscope_had_time_to_catch_up() {
+        let reported = || {
+            let mut head = DataHeader::default();
+            head.time_base.scale = Time(1e-3);
+            head
+        };
+        let start = Instant::now();
+        // two quick knob steps
+        let mut sent = vec![
+            (start, OscilloscopeCommand::SetTimeScale(Time(500e-6))),
+            (start, OscilloscopeCommand::SetTimeScale(Time(200e-6))),
+        ];
+
+        // the oscilloscope still reports the old value: the UI keeps showing the last one sent
+        let mut head = reported();
+        hold_sent_settings(&mut head, &mut sent, start + Duration::from_millis(300));
+        assert_eq!(head.time_base.scale, Time(200e-6));
+
+        // later, what the oscilloscope reports is shown again (here it refused the change)
+        let mut head = reported();
+        hold_sent_settings(&mut head, &mut sent, start + Duration::from_secs(2));
+        assert_eq!(head.time_base.scale, Time(1e-3));
+        assert!(sent.is_empty());
+    }
 
     #[test]
     fn demo_signal_stays_visible_at_slow_time_bases() {

@@ -1,13 +1,13 @@
 use super::{
-    analysis::{raw_samples, WEIRD_OFFSET},
-    OscilloscopeUiState, OwowonApp, CH1_COLOR, CH2_COLOR,
+    analysis::{is_clipped, preview_known, settings_differ, WEIRD_OFFSET},
+    OscilloscopeUiState, OwowonApp, CH1_COLOR, CH2_COLOR, WHOLE_WAVEFORM_MAX_AGE,
 };
 use egui::{pos2, Color32, Ui, Vec2};
 use egui_plot::{
     GridInput, GridMark, HLine, Line, LineStyle, Plot, PlotBounds, PlotPoint, PlotPoints, VLine,
 };
 use owowon::{
-    consts::GRID_DIV_SIZE,
+    consts::{GRID_DIV_SIZE, SAMPLES},
     data::{
         head::Channel,
         units::{Frequency, Voltage},
@@ -19,6 +19,8 @@ use std::ops::Deref;
 pub(crate) fn ui(app: &OwowonApp, ui: &mut Ui) -> bool {
     let OscilloscopeUiState {
         head,
+        captured_head,
+        whole_waveform,
         ch1_data,
         ch2_data,
         ..
@@ -27,11 +29,33 @@ pub(crate) fn ui(app: &OwowonApp, ui: &mut Ui) -> bool {
     let ch1_data = (!ch1_data.is_empty()).then_some(ch1_data.deref());
     let ch2_data = (!ch2_data.is_empty()).then_some(ch2_data.deref());
 
-    let (line1, line2) = {
-        let line1 = ch1_data.map(prep_channel_data);
-        let line2 = ch2_data.map(prep_channel_data);
-        (line1, line2)
+    // While a change of scale or position is on its way to the oscilloscope, the last waveform
+    // is drawn where the new settings will put it, a little dimmer, until the real one arrives.
+    let line = |data: &[u8], channel, color: Color32| {
+        let mut data = data;
+        let mut captured = &captured_head[channel as usize];
+        let previewing = settings_differ(channel, captured, head);
+        // A waveform that is cut off at the edge of the screen cannot show what a zoom out will
+        // look like. If there is a recent one that fit on the screen, preview that instead.
+        if previewing && is_clipped(data) {
+            if let Some((settings, samples, at)) = &whole_waveform[channel as usize] {
+                if at.elapsed() < WHOLE_WAVEFORM_MAX_AGE {
+                    (data, captured) = (samples, settings);
+                }
+            }
+        }
+        let color = if previewing {
+            color.gamma_multiply(0.55)
+        } else {
+            color
+        };
+        let place = |point| preview_known(point, channel, captured, head);
+        prep_channel_data(data, place)
+            .into_iter()
+            .map(move |points| Line::new(points).color(color))
     };
+    let lines1 = ch1_data.map(|data| line(data, Channel::Ch1, CH1_COLOR).map(|l| l.name("CH1")));
+    let lines2 = ch2_data.map(|data| line(data, Channel::Ch2, CH2_COLOR).map(|l| l.name("CH2")));
 
     let head = *head;
     let show_fft = app.persistent_state.show_fft;
@@ -70,18 +94,26 @@ pub(crate) fn ui(app: &OwowonApp, ui: &mut Ui) -> bool {
             )
         })
         .show(ui, |plot_ui| {
-            if let Some(line) = line1 {
-                plot_ui.line(Line::new(line).name("CH1").color(CH1_COLOR));
-            }
-            if let Some(line) = line2 {
-                plot_ui.line(Line::new(line).name("CH2").color(CH2_COLOR));
+            // fixed, or a previewed waveform that reaches beyond the screen would rescale the plot
+            plot_ui.set_plot_bounds(PlotBounds::from_min_max([-150.0, -128.25], [150.0, 127.25]));
+            for line in lines1
+                .into_iter()
+                .flatten()
+                .chain(lines2.into_iter().flatten())
+            {
+                plot_ui.line(line);
             }
 
             let trigger_channel = head.channel(head.trigger.items.channel);
             let voltage_per_unit = trigger_channel.scale_per_unit();
             let offset = trigger_channel.offset;
 
-            let trigger_level = head.trigger.items.level.0 / voltage_per_unit + offset as f64;
+            // The oscilloscope keeps the trigger level within 4 divisions of the center of the
+            // screen: zooming in on a channel lowers the level it reports (seen on a HDS272S, where
+            // 16.2 V became 14.3 V at 2 V/div and 7.16 V at 1 V/div), and zooming out restores it.
+            // Drawn the same way, the line does not jump when the oscilloscope reports that.
+            let trigger_level = (head.trigger.items.level.0 / voltage_per_unit + offset as f64)
+                .clamp(-4.0 * GRID_DIV_SIZE, 4.0 * GRID_DIV_SIZE);
 
             plot_ui.hline(
                 HLine::new(trigger_level)
@@ -148,14 +180,24 @@ pub(crate) fn ui(app: &OwowonApp, ui: &mut Ui) -> bool {
     hovered
 }
 
-fn prep_channel_data(data: &[u8]) -> PlotPoints {
-    PlotPoints::Owned(
-        raw_samples(data)
-            .into_iter()
-            .enumerate()
-            .map(|(i, y)| [i as f64 - WEIRD_OFFSET, y].into())
-            .collect(),
-    )
+/// The stretches of the waveform to draw; `place` is `None` for a sample whose place on the screen
+/// is not known, which leaves a gap.
+fn prep_channel_data(data: &[u8], place: impl Fn([f64; 2]) -> Option<[f64; 2]>) -> Vec<PlotPoints> {
+    // With two values per screen column (its maximum and minimum), draw both: a signal too fast
+    // for the time base then shows as a band, where the average would be a flat line.
+    let per_column = if data.len() != SAMPLES { 2 } else { 1 };
+    let mut stretches = vec![Vec::new()];
+    for (i, &value) in data.iter().enumerate() {
+        match place([(i / per_column) as f64 - WEIRD_OFFSET, value as i8 as f64]) {
+            Some(point) => stretches.last_mut().unwrap().push(point),
+            None => stretches.push(Vec::new()),
+        }
+    }
+    stretches
+        .into_iter()
+        .filter(|points| !points.is_empty())
+        .map(PlotPoints::from)
+        .collect()
 }
 
 const FFT_MIN_DBV: f64 = -120.0;
