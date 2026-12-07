@@ -1,14 +1,46 @@
 //! FFT of the on-screen samples (and the CSV export, which lives in the library).
 
-use owowon::data::head::{Channel, DataHeader};
 pub use owowon::export::{csv, seconds_per_sample, volts, WEIRD_OFFSET};
+use owowon::{
+    consts::{SAMPLES, SCREEN_BOTTOM, SCREEN_TOP},
+    data::head::{Channel, DataHeader},
+};
 use rustfft::{num_complex::Complex, FftPlanner};
 use std::f64::consts::PI;
 
-/// The lowest and highest sample value the oscilloscope sends; what is beyond is cut off there.
-/// Measured on a HDS272S by moving a channel far down and far up.
-const SCREEN_BOTTOM: f64 = -117.0;
-const SCREEN_TOP: f64 = 116.0;
+/// Maximum and minimum of a screen column that are no further apart than this (in screen units)
+/// are drawn as one point in the middle: that is noise or the slope within the column.
+const THIN_LINE: f64 = 3.0;
+
+/// The points to draw a waveform through, as `[x from the center of the screen, y]` in screen
+/// units.
+///
+/// A HDS272S sends two values per screen column, its maximum and minimum, which it draws as a
+/// bar one pixel wide. Here a column is:
+/// - one point in the middle if the two are close ([`THIN_LINE`]). Drawing both would turn a
+///   slope into a zigzag, most visibly at fast time bases, where every column has a little of it.
+/// - both values otherwise, so that a signal too fast for the time base shows as a band and an
+///   edge as a stroke. The one nearer to where the line comes from goes first; always maximum
+///   first, the line would go up, down and up again at a rising edge.
+pub fn screen_points(data: &[u8]) -> Vec<[f64; 2]> {
+    let per_column = if data.len() != SAMPLES { 2 } else { 1 };
+    let mut points = Vec::with_capacity(data.len());
+    let mut previous: Option<f64> = None;
+    for (column, values) in data.chunks(per_column).enumerate() {
+        let x = column as f64 - WEIRD_OFFSET;
+        let mut ys: Vec<f64> = values.iter().map(|&v| v as i8 as f64).collect();
+        if let &[first, second] = ys.as_slice() {
+            if (first - second).abs() <= THIN_LINE {
+                ys = vec![(first + second) / 2.0];
+            } else if previous.is_some_and(|from| (second - from).abs() < (first - from).abs()) {
+                ys.swap(0, 1);
+            }
+        }
+        previous = ys.last().copied();
+        points.extend(ys.into_iter().map(|y| [x, y]));
+    }
+    points
+}
 
 /// Whether part of the waveform was beyond the screen and got cut off. Such samples say nothing
 /// about how high the signal really goes, so they cannot predict what a zoom out will show.
@@ -265,6 +297,45 @@ mod tests {
         // before the first settings arrive there is nothing to preview
         let unknown = DataHeader::default();
         assert_eq!(preview([10.0, 20.0], ch, &unknown, &unknown), [10.0, 20.0]);
+    }
+
+    #[test]
+    fn an_edge_is_one_stroke_and_a_slope_a_thin_line() {
+        // (maximum, minimum) per column, as sent on the edges of a square wave:
+        // low, low, the rising edge, high, high, the falling edge, low
+        let low = (-36i8) as u8;
+        let high = 116u8;
+        let data = [
+            low, low, low, low, high, low, high, high, high, high, high, low, low, low,
+        ];
+        let points = screen_points(&data);
+        let (l, h) = (-36.0, 116.0);
+        // up once and down once: no going back and forth at the edges
+        let ys: Vec<f64> = points.iter().map(|p| p[1]).collect();
+        assert_eq!(ys, [l, l, l, h, h, h, h, l, l]);
+        // the rising edge is the two points of the third column
+        assert_eq!(points[2][0], points[3][0]);
+        assert_eq!(points[3][0], 2.0 - WEIRD_OFFSET);
+
+        // a slope at a fast time base, as sent at 1 us/div: each column a little of it.
+        // Drawn through both values it would go down again in every column.
+        let slope: Vec<u8> = [
+            (-41i8, -43i8),
+            (-40, -42),
+            (-38, -40),
+            (-37, -39),
+            (-36, -38),
+        ]
+        .into_iter()
+        .flat_map(|(max, min)| [max as u8, min as u8])
+        .collect();
+        let ys: Vec<f64> = screen_points(&slope).iter().map(|p| p[1]).collect();
+        assert_eq!(ys, [-42.0, -41.0, -39.0, -38.0, -37.0]);
+
+        // one value per column: as it comes
+        let single = [7u8; SAMPLES];
+        assert_eq!(screen_points(&single).len(), SAMPLES);
+        assert_eq!(screen_points(&single)[1], [1.0 - WEIRD_OFFSET, 7.0]);
     }
 
     #[test]

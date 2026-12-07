@@ -172,6 +172,16 @@ pub(crate) fn ui(app: &mut OwowonApp, ui: &mut Ui, command_tx: &Commands) {
         },
     );
 
+    section(
+        ui,
+        "PIEZO SWEEP",
+        GENERAL_COLOR,
+        |_| {},
+        |ui| {
+            ui.collapsing("Frequency sweep", |ui| app.sweep.panel(ui, command_tx));
+        },
+    );
+
     caption(
         ui,
         "Turn a knob by scrolling over it or dragging it up/down.\n\

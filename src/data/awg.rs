@@ -2,6 +2,8 @@ use super::units::{Frequency, Voltage};
 use strum::{Display, EnumCount, EnumIter, EnumString};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, EnumString, EnumIter, EnumCount, Display)]
+// firmware versions differ in how they capitalize these: a HDS272S reports "SINe" and "SINC"
+#[strum(ascii_case_insensitive)]
 pub enum AwgMode {
     #[default]
     // different firmware versions use different capitalization
@@ -89,5 +91,26 @@ impl From<bool> for AwgChannelDisplay {
         } else {
             AwgChannelDisplay::Off
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modes_are_recognised_however_the_firmware_capitalizes_them() {
+        for (reply, mode) in [
+            ("SINe", AwgMode::Sine),
+            ("SINE", AwgMode::Sine),
+            ("SINC", AwgMode::Sinc),
+            ("Sinc", AwgMode::Sinc),
+            ("SQUare", AwgMode::Square),
+            ("AmpALT", AwgMode::AmpAlt),
+            ("STAIRDN", AwgMode::StairDown),
+        ] {
+            assert_eq!(reply.parse::<AwgMode>(), Ok(mode), "{reply}");
+        }
+        assert!("nonsense".parse::<AwgMode>().is_err());
     }
 }

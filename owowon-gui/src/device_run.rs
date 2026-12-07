@@ -11,6 +11,7 @@ use owowon::{
     },
     device::{run_device_loop, Device, RunError},
     scaled_number::ScaledNumber,
+    sweep::{run_now, SimulatedPiezo, Sweep, SweepEvent},
     InitialDeviceRunConfig, OscilloscopeCommand, OscilloscopeData, OscilloscopeMessage,
     OscilloscopeRunCommand, OscilloscopeRunSetting, SignalData,
 };
@@ -137,17 +138,27 @@ impl DeviceRun {
                 head.run_status = RunStatus::Triggering;
                 let mut measurements_enabled = false;
                 let mut noise = 1u32;
+                let mut sweep: Option<(Sweep, SimulatedPiezo)> = None;
 
                 loop {
                     loop {
                         match command_rx.try_recv() {
-                            Ok(OscilloscopeRunCommand::Command(cmd)) => {
-                                apply_command(&mut head, cmd)
-                            }
-                            Ok(OscilloscopeRunCommand::RunSetting(
-                                OscilloscopeRunSetting::SetMeasurementsEnabled(enabled),
-                            )) => measurements_enabled = enabled,
-                            Ok(_) => {}
+                            Ok(OscilloscopeRunCommand::Command(cmd)) => cmd.apply_to(&mut head),
+                            Ok(OscilloscopeRunCommand::RunSetting(setting)) => match setting {
+                                OscilloscopeRunSetting::SetMeasurementsEnabled(enabled) => {
+                                    measurements_enabled = enabled
+                                }
+                                OscilloscopeRunSetting::StartSweep(config) => {
+                                    let mut piezo = SimulatedPiezo::new(config.reference);
+                                    let Ok(started) = run_now(Sweep::start(&mut piezo, config));
+                                    sweep = Some((started, piezo));
+                                }
+                                OscilloscopeRunSetting::StopSweep if sweep.take().is_some() => {
+                                    let finished = OscilloscopeMessage::Sweep(SweepEvent::Finished);
+                                    let _ = message_tx.blocking_send(finished);
+                                }
+                                _ => {}
+                            },
                             Err(TryRecvError::Empty) => break,
                             Err(TryRecvError::Disconnected) => return Ok(()),
                         }
@@ -159,10 +170,36 @@ impl DeviceRun {
                         noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
                         (noise >> 8) as f64 / (1 << 24) as f64
                     };
-                    let signal_data = SignalData {
-                        ch0_data: demo_samples(&head, 0, &mut random),
-                        ch1_data: demo_samples(&head, 1, &mut random),
-                        header: head,
+                    // during a sweep, the simulated piezo takes the place of the demo signals
+                    let swept = sweep.as_mut().map(|(running, piezo)| {
+                        let Ok(step) = run_now(running.step(piezo));
+                        step
+                    });
+                    let signal_data = match swept {
+                        Some(step) => {
+                            let (event, signal) = match step {
+                                Some((point, signal)) => (SweepEvent::Point(point), Some(signal)),
+                                None => (SweepEvent::Finished, None),
+                            };
+                            if message_tx
+                                .blocking_send(OscilloscopeMessage::Sweep(event))
+                                .is_err()
+                            {
+                                return Ok(());
+                            }
+                            match signal {
+                                Some(signal) => signal,
+                                None => {
+                                    sweep = None;
+                                    continue;
+                                }
+                            }
+                        }
+                        None => SignalData {
+                            ch0_data: demo_samples(&head, 0, &mut random),
+                            ch1_data: demo_samples(&head, 1, &mut random),
+                            header: head,
+                        },
                     };
 
                     let data = OscilloscopeData {
@@ -282,38 +319,6 @@ fn demo_measurements(signal: &DemoSignal) -> Measurements {
     }
 }
 
-/// What a command does to the settings. Used by the demo device, and by the UI to show a change
-/// right away instead of when the oscilloscope reports it.
-pub fn apply_command(head: &mut DataHeader, cmd: OscilloscopeCommand) {
-    use OscilloscopeCommand::*;
-
-    let trigger = &mut head.trigger.items;
-    match cmd {
-        SetHorizontalOffset(divs) => {
-            head.time_base.h_offset = (divs * GRID_DIV_SIZE).round() as i64
-        }
-        SetChannelDisplay(ch, display) => head.channels[ch as usize].display = display,
-        SetChannelVOffset(ch, divs) => {
-            head.channels[ch as usize].offset = (divs * GRID_DIV_SIZE).round() as i64
-        }
-        SetChannelVScale(ch, attenuated) => {
-            let info = &mut head.channels[ch as usize];
-            info.scale = Voltage(attenuated.0 / info.probe.0 as f64);
-        }
-        SetChannelCoupling(ch, coupling) => head.channels[ch as usize].coupling = coupling,
-        SetChannelAttenuation(ch, probe) => head.channels[ch as usize].probe = probe,
-        SetTimeScale(time) => head.time_base.scale = time,
-        SetTriggerSource(ch) => trigger.channel = ch,
-        SetTriggerEdge(edge) => trigger.edge = edge,
-        SetTriggerLevel(level) => trigger.level = level,
-        SetTriggerSweep(sweep) => trigger.sweep = sweep,
-        SetTriggerCoupling(coupling) => trigger.coupling = coupling,
-        SetAcquisitionMode(mode) => head.sample.sample_type = mode,
-        SetAcquisitionDepth(depth) => head.sample.depmem = depth,
-        Auto => {}
-    }
-}
-
 /// How long the UI keeps showing a setting it sent, however the oscilloscope reports it. Long enough
 /// for the command to get there and take effect; after that the oscilloscope has the last word
 /// (it may have refused the value).
@@ -328,7 +333,7 @@ pub fn hold_sent_settings(
 ) {
     sent.retain(|(at, _)| now.duration_since(*at) < HOLD_SENT_SETTINGS);
     for (_, cmd) in sent.iter() {
-        apply_command(head, *cmd);
+        cmd.apply_to(head);
     }
 }
 

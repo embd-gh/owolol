@@ -1,5 +1,5 @@
 use super::{
-    analysis::{is_clipped, preview_known, settings_differ, WEIRD_OFFSET},
+    analysis::{is_clipped, preview_known, screen_points, settings_differ},
     OscilloscopeUiState, OwowonApp, CH1_COLOR, CH2_COLOR, WHOLE_WAVEFORM_MAX_AGE,
 };
 use egui::{pos2, Color32, Ui, Vec2};
@@ -7,7 +7,7 @@ use egui_plot::{
     GridInput, GridMark, HLine, Line, LineStyle, Plot, PlotBounds, PlotPoint, PlotPoints, VLine,
 };
 use owowon::{
-    consts::{GRID_DIV_SIZE, SAMPLES},
+    consts::GRID_DIV_SIZE,
     data::{
         head::Channel,
         units::{Frequency, Voltage},
@@ -59,9 +59,14 @@ pub(crate) fn ui(app: &OwowonApp, ui: &mut Ui) -> bool {
 
     let head = *head;
     let show_fft = app.persistent_state.show_fft;
+    let show_sweep = app.sweep.show;
     let height = ui.available_height();
     let plot = Plot::new("osc")
-        .height(if show_fft { height / 2.0 } else { height })
+        .height(if show_fft || show_sweep {
+            height / 2.0
+        } else {
+            height
+        })
         .include_y(-128.25)
         .include_y(127.25)
         .include_x(-150.0f32)
@@ -173,7 +178,9 @@ pub(crate) fn ui(app: &OwowonApp, ui: &mut Ui) -> bool {
         );
     }
 
-    if show_fft {
+    if show_sweep {
+        app.sweep.plot(ui);
+    } else if show_fft {
         fft_ui(app, ui);
     }
 
@@ -183,12 +190,9 @@ pub(crate) fn ui(app: &OwowonApp, ui: &mut Ui) -> bool {
 /// The stretches of the waveform to draw; `place` is `None` for a sample whose place on the screen
 /// is not known, which leaves a gap.
 fn prep_channel_data(data: &[u8], place: impl Fn([f64; 2]) -> Option<[f64; 2]>) -> Vec<PlotPoints> {
-    // With two values per screen column (its maximum and minimum), draw both: a signal too fast
-    // for the time base then shows as a band, where the average would be a flat line.
-    let per_column = if data.len() != SAMPLES { 2 } else { 1 };
     let mut stretches = vec![Vec::new()];
-    for (i, &value) in data.iter().enumerate() {
-        match place([(i / per_column) as f64 - WEIRD_OFFSET, value as i8 as f64]) {
+    for point in screen_points(data) {
+        match place(point) {
             Some(point) => stretches.last_mut().unwrap().push(point),
             None => stretches.push(Vec::new()),
         }

@@ -1,9 +1,10 @@
 use crate::{
     data::{
-        awg::{AwgChannelDisplay, AwgConfig},
+        awg::{AwgChannelDisplay, AwgConfig, AwgMode},
         head::{Channel, ChannelDisplay, DataHeader},
         units::{Frequency, Voltage},
     },
+    sweep::{GeneratorSetting, Sweep, SweepDevice, SweepEvent},
     InitialDeviceRunConfig, Measurements, OscilloscopeCommand, OscilloscopeData,
     OscilloscopeMessage, OscilloscopeRunCommand, OscilloscopeRunSetting, SignalData,
 };
@@ -446,6 +447,7 @@ pub async fn run_device_loop(
     let mut measurements = [Measurements::default(), Measurements::default()];
     let mut next_measurement = 0;
     let mut last_command: Option<(String, Instant)> = None;
+    let mut sweep: Option<Sweep> = None;
     let mut ch0_enabled = true;
     let mut ch1_enabled = true;
     let mut measurements_enabled = initial_config.measurements_enabled;
@@ -501,17 +503,61 @@ pub async fn run_device_loop(
                             break 'main;
                         }
                     }
+                    OscilloscopeRunSetting::StartSweep(config) => {
+                        if let Some(running) = sweep.take() {
+                            running.finish(&mut io).await?;
+                        }
+                        sweep = Some(Sweep::start(&mut io, config).await?);
+                    }
+                    OscilloscopeRunSetting::StopSweep => {
+                        if let Some(running) = sweep.take() {
+                            running.finish(&mut io).await?;
+                            let finished = OscilloscopeMessage::Sweep(SweepEvent::Finished);
+                            if message_tx.send(finished).await.is_err() {
+                                break 'main;
+                            }
+                        }
+                    }
                 },
             }
         }
 
         let i = Instant::now();
 
-        let signal_data = get_signal(&mut io, ch0_enabled, ch1_enabled).await?;
+        // during a sweep, each frame is the measurement of one frequency
+        let signal_data = if let Some(running) = &mut sweep {
+            let event = match running.step(&mut io).await? {
+                Some((point, signal)) => Ok((SweepEvent::Point(point), signal)),
+                None => Err(SweepEvent::Finished),
+            };
+            if event.is_err() {
+                if let Some(running) = sweep.take() {
+                    running.finish(&mut io).await?;
+                }
+            }
+            let (event, signal) = match event {
+                Ok((event, signal)) => (event, Some(signal)),
+                Err(event) => (event, None),
+            };
+            notify_updated();
+            if message_tx
+                .send(OscilloscopeMessage::Sweep(event))
+                .await
+                .is_err()
+            {
+                break 'main;
+            }
+            match signal {
+                Some(signal) => signal,
+                None => continue 'main,
+            }
+        } else {
+            get_signal(&mut io, ch0_enabled, ch1_enabled).await?
+        };
         ch0_enabled = signal_data.header.channels[0].display == ChannelDisplay::On;
         ch1_enabled = signal_data.header.channels[1].display == ChannelDisplay::On;
 
-        let measurements = if measurements_enabled {
+        let measurements = if measurements_enabled && sweep.is_none() {
             // Every value is a query of its own, 12 for two channels. Reading them all for each
             // frame would slow the waveform down several times (and the newer firmware cannot
             // take such a burst, see `NEW_FIRMWARE_PAUSE`), so each frame reads one value,
@@ -565,6 +611,60 @@ pub async fn run_device_loop(
     }
 
     Ok(())
+}
+
+impl SweepDevice for Io {
+    type Error = RunError;
+
+    async fn command(&mut self, cmd: OscilloscopeCommand) -> Result<(), RunError> {
+        self.breather().await;
+        send_command(cmd, self).await
+    }
+
+    async fn generator(&mut self, setting: GeneratorSetting) -> Result<(), RunError> {
+        self.breather().await;
+        let sent: Result<(), IoError> = async {
+            match setting {
+                GeneratorSetting::Sine { amplitude } => {
+                    self.send(b":FUNC SINE").await?;
+                    self.send_with_writer(|w| write!(w, ":FUNC:AMPL {amplitude}"))
+                        .await?;
+                    self.send(b":FUNC:OFFS 0").await
+                }
+                GeneratorSetting::Frequency(frequency) => {
+                    self.send_with_writer(|w| write!(w, ":FUNC:FREQ {frequency}"))
+                        .await
+                }
+                GeneratorSetting::Output(on) => {
+                    self.send_with_writer(|w| write!(w, ":CHAN {}", AwgChannelDisplay::from(on)))
+                        .await
+                }
+            }
+        }
+        .await;
+        Ok(sent.map_err(SetAwgConfigError::from)?)
+    }
+
+    async fn generator_output(&mut self) -> Result<bool, RunError> {
+        self.breather().await;
+        let buf = &mut [0u8; 64];
+        let reply = self
+            .send_with_output(b":CHAN?", buf)
+            .await
+            .map_err(SetAwgConfigError::from)?;
+        Ok(String::from_utf8_lossy(reply)
+            .trim()
+            .eq_ignore_ascii_case("ON"))
+    }
+
+    async fn acquire(&mut self) -> Result<SignalData, RunError> {
+        self.breather().await;
+        Ok(get_signal(self, true, true).await?)
+    }
+
+    async fn wait(&mut self, duration: Duration) {
+        tokio::time::sleep(duration).await;
+    }
 }
 
 /// Of the commands that queued up, keeps the last one for each setting (in the original order):
@@ -715,7 +815,11 @@ async fn read_awg_config(io: &mut Io) -> Result<AwgConfig, ReadAwgConfigError> {
         },
         mode: {
             let mode = io.send_with_output(b":FUNC?", buf).await?;
-            from_utf8(mode)?.trim().parse().context(ParseAwgModeSnafu)?
+            // a function this program does not know is no reason to give up the connection
+            from_utf8(mode)?.trim().parse().unwrap_or_else(|_| {
+                trace("unknown generator function:", mode);
+                AwgMode::default()
+            })
         },
         frequency: {
             let freq = io.send_with_output(b":FUNC:FREQ?", buf).await?;

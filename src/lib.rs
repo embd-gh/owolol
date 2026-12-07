@@ -15,6 +15,7 @@ pub mod data;
 pub mod device;
 pub mod export;
 pub mod scaled_number;
+pub mod sweep;
 
 #[derive(Debug, Clone, Copy)]
 pub enum OscilloscopeRunCommand {
@@ -52,11 +53,48 @@ pub enum OscilloscopeCommand {
     Auto,
 }
 
+impl OscilloscopeCommand {
+    /// What the command does to the settings. Used by simulated devices, and by the UI to show a
+    /// change right away instead of when the oscilloscope reports it.
+    pub fn apply_to(self, head: &mut DataHeader) {
+        use OscilloscopeCommand::*;
+
+        let trigger = &mut head.trigger.items;
+        match self {
+            SetHorizontalOffset(divs) => {
+                head.time_base.h_offset = (divs * consts::GRID_DIV_SIZE).round() as i64
+            }
+            SetChannelDisplay(ch, display) => head.channels[ch as usize].display = display,
+            SetChannelVOffset(ch, divs) => {
+                head.channels[ch as usize].offset = (divs * consts::GRID_DIV_SIZE).round() as i64
+            }
+            SetChannelVScale(ch, attenuated) => {
+                let info = &mut head.channels[ch as usize];
+                info.scale = Voltage(attenuated.0 / info.probe.0 as f64);
+            }
+            SetChannelCoupling(ch, coupling) => head.channels[ch as usize].coupling = coupling,
+            SetChannelAttenuation(ch, probe) => head.channels[ch as usize].probe = probe,
+            SetTimeScale(time) => head.time_base.scale = time,
+            SetTriggerSource(ch) => trigger.channel = ch,
+            SetTriggerEdge(edge) => trigger.edge = edge,
+            SetTriggerLevel(level) => trigger.level = level,
+            SetTriggerSweep(sweep) => trigger.sweep = sweep,
+            SetTriggerCoupling(coupling) => trigger.coupling = coupling,
+            SetAcquisitionMode(mode) => head.sample.sample_type = mode,
+            SetAcquisitionDepth(depth) => head.sample.depmem = depth,
+            Auto => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum OscilloscopeRunSetting {
     SetMeasurementsEnabled(bool),
     ReadAwgConfig,
     SetAwgConfig(AwgConfig),
+    /// Replaces a sweep that is running.
+    StartSweep(sweep::SweepConfig),
+    StopSweep,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -64,6 +102,7 @@ pub enum OscilloscopeRunSetting {
 pub enum OscilloscopeMessage {
     Data(OscilloscopeData),
     Awg(AwgConfig),
+    Sweep(sweep::SweepEvent),
 }
 
 #[derive(Debug, Default)]

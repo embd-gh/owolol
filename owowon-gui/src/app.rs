@@ -6,7 +6,7 @@ use self::{
     },
 };
 use crate::{
-    device_run::{apply_command, hold_sent_settings, DeviceRun, DeviceRunState},
+    device_run::{hold_sent_settings, DeviceRun, DeviceRunState},
     optional_sender::OptionalSender,
     selectable_label_full_width::SelectableLabelFullWidth,
 };
@@ -33,6 +33,7 @@ mod cmds;
 mod plot;
 mod shortcuts;
 mod side_panel;
+mod sweep_ui;
 mod utils;
 
 /// How long a waveform that fit on the screen is good for previews of one that does not: the
@@ -142,6 +143,7 @@ pub struct OwowonApp {
     horizontal_offset_string: String,
     trigger_level_string: String,
     trigger_knob: side_panel::TriggerKnob,
+    sweep: sweep_ui::SweepUi,
 
     osc_ui_state: OscilloscopeUiState,
 
@@ -274,7 +276,7 @@ impl eframe::App for OwowonApp {
 
         for cmd in command_tx.take_sent() {
             if let OscilloscopeRunCommand::Command(cmd) = cmd {
-                apply_command(&mut self.osc_ui_state.head, cmd);
+                cmd.apply_to(&mut self.osc_ui_state.head);
                 self.sent_settings.push((Instant::now(), cmd));
             }
         }
@@ -428,7 +430,7 @@ impl OwowonApp {
         self.device_run.update();
 
         match &mut self.device_run {
-            DeviceRunState::Stopped => {}
+            DeviceRunState::Stopped => self.sweep.stopped(),
             DeviceRunState::Error(e) => {
                 self.last_device_error = Some(snafu::Report::from_error(&*e).to_string());
                 self.device_run = DeviceRunState::Stopped;
@@ -436,17 +438,25 @@ impl OwowonApp {
             DeviceRunState::Running(run) => {
                 let channel = run.message_channel();
 
-                match channel.try_recv() {
-                    Ok(OscilloscopeMessage::Data(data)) => {
-                        let mut target = data.signal_data.header;
-                        hold_sent_settings(&mut target, &mut self.sent_settings, Instant::now());
-                        let state = &mut self.osc_ui_state;
-                        update_osc_ui_state(state, data, target, self.persistent_state.fft_average);
+                // everything that arrived: one frame can come with several messages
+                while let Ok(message) = channel.try_recv() {
+                    match message {
+                        OscilloscopeMessage::Data(data) => {
+                            let mut target = data.signal_data.header;
+                            hold_sent_settings(
+                                &mut target,
+                                &mut self.sent_settings,
+                                Instant::now(),
+                            );
+                            let state = &mut self.osc_ui_state;
+                            let average = self.persistent_state.fft_average;
+                            update_osc_ui_state(state, data, target, average);
+                        }
+                        OscilloscopeMessage::Awg(awg_config) => {
+                            update_awg_state(&mut self.awg_state, awg_config)
+                        }
+                        OscilloscopeMessage::Sweep(event) => self.sweep.on_event(event),
                     }
-                    Ok(OscilloscopeMessage::Awg(awg_config)) => {
-                        update_awg_state(&mut self.awg_state, awg_config)
-                    }
-                    Err(_) => {}
                 }
             }
         }
@@ -464,6 +474,8 @@ impl OwowonApp {
                 if ui.button("disconnect").clicked() {
                     self.device_run.stop();
                 }
+                ui.toggle_value(&mut self.sweep.show, "Sweep")
+                    .on_hover_text("Show the results of the piezo sweep below the waveform");
                 ui.toggle_value(&mut self.persistent_state.show_fft, "FFT");
                 if self.persistent_state.show_fft {
                     ui.add(
