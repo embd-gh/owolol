@@ -1,55 +1,17 @@
-# owolol - Oscilloscope UI, command line and piezo sweeps for the Owon HDS series
+# owolol
 
-A fork of [owowon](https://github.com/seritools/owowon) by seritools, extended with Linux support,
-the newer firmware of the HDS272S, a redesigned UI, FFT, a command line tool and frequency sweeps
-for testing piezo elements. The programs and the library inside are still called `owowon`.
+A desktop program and a command line tool for the Owon HDS200 series of handheld oscilloscopes
+with built-in waveform generator. It is a fork of [owowon](https://github.com/seritools/owowon) by
+seritools; the programs and the library inside are still called `owowon`.
 
-## What this fork changes
-
-The original WinRT/WinUSB communication is replaced with [`nusb`](https://crates.io/crates/nusb)
-(pure Rust, cross-platform), so the program runs on Linux. It has been used on Ubuntu with a
-HDS272S with firmware V11.1.2. That firmware answers measurement and generator queries in a
-different format than the firmware the original was written for, and reports its vertical scales
-differently; both are understood. Windows has not been tried since this change.
-
-Install the udev rule (see below). Without it, ModemManager takes the oscilloscope for a modem
-whenever it is plugged in and sends it AT commands for a few seconds, which can make it hang and
-switch off.
-
-What to expect with that firmware (V11.1.2):
-
-- It locks up (and switches itself off a little later) when it is polled without pauses, so the
-  program waits 100 ms between exchanges. That gives about 8 waveform updates per second with one
-  channel and about 4 with two, instead of the rates mentioned under Features. One channel at this
-  pace was tested for thousands of updates; two channels less so.
-- Knob changes are shown at once, with a dimmed preview of the waveform, and sent to the
-  oscilloscope when it is ready for them.
-- To see what is exchanged with the device, start the program with the environment variable
-  `OWOWON_TRACE` set; every command and reply is then logged to stderr.
-
-## Supported devices
-
-The original program was tested by its author with a HDS2102S, firmware 1.5.1. This fork has only
-been run with a HDS272S, firmware V11.1.2. Other oscilloscopes of the HDS200 range will probably
-work, with more or fewer quirks than listed here.
-
-## Installation
-
-Linux: allow access to the oscilloscope without root, then replug it:
-
-```sh
-sudo cp 70-owon-hds.rules /etc/udev/rules.d/ && sudo udevadm control --reload
-cargo run --release -p owowon-gui
-```
-
-Windows: the device needs the WinUSB driver, e.g. via [Zadig](https://zadig.akeo.ie/)
-([screenshot](docs/zadig.png)) or the one in the `winusb driver` folder.
+![The program showing two channels, with the knobs for scales, positions and trigger at the right](docs/screenshot.png)
 
 ## Features
 
 - Live waveform of both channels, with settings that can be changed while acquiring. How fast it
   updates depends on the firmware: up to ~100 readings per second with the older one according to
-  the original author, about 8 (one channel) or 4 (two channels) with V11.1.2, see above.
+  the original author, about 8 (one channel) or 4 (two channels) with V11.1.2, see
+  [below](#this-fork-and-the-newer-firmware).
 - More measurements (see [limitations](#limitations) below)
 - Almost everything needed for everyday usage is controllable through the UI:
   - Auto function
@@ -73,6 +35,20 @@ Windows: the device needs the WinUSB driver, e.g. via [Zadig](https://zadig.akeo
 
 Note: DMM readout/control support is technically possible, but currently not implemented.
 
+![The FFT view below the waveform, showing the harmonics of a square wave](docs/fft.png)
+
+## Installation
+
+Linux: allow access to the oscilloscope without root, then replug it:
+
+```sh
+sudo cp 70-owon-hds.rules /etc/udev/rules.d/ && sudo udevadm control --reload
+cargo run --release -p owowon-gui
+```
+
+Windows: the device needs the WinUSB driver, e.g. via [Zadig](https://zadig.akeo.ie/)
+([screenshot](docs/zadig.png)) or the one in the `winusb driver` folder.
+
 ## Knobs
 
 The side panel has knobs for the scales, positions and the trigger level. Turn one by scrolling the
@@ -88,6 +64,8 @@ For testing piezo (PZT) elements and how they are mounted: the built-in generato
 with a sine at one frequency after another, both channels measure, and the program works out
 amplitude and phase of the two signals at each frequency. For every frequency it picks a time base
 that shows a few periods and ranges both channels so that the signals are large but not cut off.
+
+![An impedance sweep of a piezo: the dip is its resonance, the peak its anti-resonance, with the phase below](docs/sweep.png)
 
 Two set-ups (in the GUI under "Piezo sweep" in the side panel; "Drive on" is the channel on the
 generator's signal, by default CH1):
@@ -154,6 +132,35 @@ cargo run -p owowon-tinker-cli                             # interactive, replie
     disabled). Press `Alt` to force `Ch2` (if enabled)
   - with `Shift`: bigger steps
   - with `Ctrl`: smaller steps
+
+## This fork and the newer firmware
+
+The original WinRT/WinUSB communication is replaced with [`nusb`](https://crates.io/crates/nusb)
+(pure Rust, cross-platform), so the program runs on Linux. It has been used on Ubuntu with a
+HDS272S with firmware V11.1.2. That firmware answers measurement and generator queries in a
+different format than the firmware the original was written for, and reports its vertical scales
+differently; both are understood. Windows has not been tried since this change.
+
+Install the udev rule (see [Installation](#installation)). Without it, ModemManager takes the oscilloscope for a modem
+whenever it is plugged in and sends it AT commands for a few seconds, which can make it hang and
+switch off.
+
+What to expect with that firmware (V11.1.2):
+
+- It locks up (and switches itself off a little later) when it is polled without pauses, so the
+  program waits 100 ms between exchanges. That gives about 8 waveform updates per second with one
+  channel and about 4 with two, instead of the rates mentioned under Features. One channel at this
+  pace was tested for thousands of updates; two channels less so.
+- Knob changes are shown at once, with a dimmed preview of the waveform, and sent to the
+  oscilloscope when it is ready for them.
+- To see what is exchanged with the device, start the program with the environment variable
+  `OWOWON_TRACE` set; every command and reply is then logged to stderr.
+
+## Supported devices
+
+The original program was tested by its author with a HDS2102S, firmware 1.5.1. This fork has only
+been run with a HDS272S, firmware V11.1.2. Other oscilloscopes of the HDS200 range will probably
+work, with more or fewer quirks than listed here.
 
 ## Limitations
 
