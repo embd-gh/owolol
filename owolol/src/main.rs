@@ -19,8 +19,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
+    // The program was called owowon before: take its settings along once.
+    if let (Some(new), Some(old)) = (eframe::storage_dir("owolol"), eframe::storage_dir("owowon")) {
+        if !new.exists() && old.join("app.ron").exists() {
+            // without them the program just starts with its defaults
+            let _ = std::fs::create_dir_all(&new)
+                .and_then(|()| std::fs::copy(old.join("app.ron"), new.join("app.ron")));
+        }
+    }
+
     eframe::run_native(
-        "owowon",
+        "owolol",
         native_options,
         Box::new(|cc| Box::new(app::OwowonApp::new(cc))),
     )?;

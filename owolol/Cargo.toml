@@ -1,5 +1,5 @@
 [package]
-name = "owowon-gui"
+name = "owolol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,3 +17,4 @@ snafu = { workspace = true }
 owowon = { path = ".." }
 rustfft = "6.4.1"
 arrayvec = "0.7"
+image = { version = "0.24", default-features = false, features = ["png"] }

@@ -1,5 +1,7 @@
 /target
 /Cargo.lock
 # what the programs write into the working directory
+/owolol-*.csv
+/owolol-*.png
 /owowon-*.csv
 /trace.log

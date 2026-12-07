@@ -1,4 +1,3 @@
-use super::OscilloscopeUiState;
 use crate::optional_sender::OptionalSender;
 use owowon::{
     data::{
@@ -15,15 +14,6 @@ use owowon::{
 impl OptionalSender<OscilloscopeRunCommand> {
     pub fn run_auto(&self) {
         self.send(OscilloscopeCommand::Auto);
-    }
-
-    pub fn toggle_measurements(&self, osc_ui_state: &OscilloscopeUiState) {
-        let measurements_enabled = osc_ui_state.measurements.is_some();
-        self.set_measurements_enabled(!measurements_enabled)
-    }
-
-    pub fn set_measurements_enabled(&self, enabled: bool) {
-        self.send(OscilloscopeRunSetting::SetMeasurementsEnabled(enabled));
     }
 
     pub fn set_channel_display(&self, channel: Channel, display: bool) {

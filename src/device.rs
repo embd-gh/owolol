@@ -451,6 +451,7 @@ pub async fn run_device_loop(
     let mut ch0_enabled = true;
     let mut ch1_enabled = true;
     let mut measurements_enabled = initial_config.measurements_enabled;
+    let mut dmm_enabled = false;
 
     'main: loop {
         let mut pending = Vec::new();
@@ -462,6 +463,7 @@ pub async fn run_device_loop(
             }
         }
 
+        let mut sent_one = false;
         for cmd in last_of_each_setting(pending) {
             match cmd {
                 OscilloscopeRunCommand::Command(c) => {
@@ -475,6 +477,10 @@ pub async fn run_device_loop(
                     });
                     last_command = Some((text, Instant::now()));
                     if !repeated {
+                        // several at once, like a saved set-up: not back to back
+                        if std::mem::replace(&mut sent_one, true) {
+                            io.breather().await;
+                        }
                         send_command(c, &mut io).await?;
                     }
                 }
@@ -503,6 +509,16 @@ pub async fn run_device_loop(
                             break 'main;
                         }
                     }
+                    OscilloscopeRunSetting::SetRunning(run) => {
+                        // not in Owon's document; a HDS272S (V11.1.2) understands it
+                        let command: &[u8] = if run {
+                            b":RUNning RUN"
+                        } else {
+                            b":RUNning STOP"
+                        };
+                        io.send(command).await?;
+                    }
+                    OscilloscopeRunSetting::SetDmmEnabled(enabled) => dmm_enabled = enabled,
                     OscilloscopeRunSetting::StartSweep(config) => {
                         if let Some(running) = sweep.take() {
                             running.finish(&mut io).await?;
@@ -589,6 +605,26 @@ pub async fn run_device_loop(
         } else {
             None
         };
+
+        if dmm_enabled && sweep.is_none() {
+            io.breather().await;
+            let buf = &mut [0u8; 64];
+            // not in Owon's document either
+            let reply = io.send_with_output(b":DMM:MEAS?", buf).await?;
+            // anything but a number (the multimeter may be off) is no reading
+            if let Some(value) = std::str::from_utf8(reply)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+            {
+                if message_tx
+                    .send(OscilloscopeMessage::Dmm(value))
+                    .await
+                    .is_err()
+                {
+                    break 'main;
+                }
+            }
+        }
 
         let elapsed = i.elapsed();
 
@@ -1017,6 +1053,11 @@ pub enum RunError {
     #[snafu(context(false))]
     SetAwgConfig {
         source: SetAwgConfigError,
+    },
+    /// run/stop or the multimeter reading
+    #[snafu(context(false))]
+    Other {
+        source: IoError,
     },
 }
 

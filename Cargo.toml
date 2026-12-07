@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["./owowon-gui", "./owowon-tinker-cli"]
+members = ["./owolol", "./owolol-cli"]
 
 [workspace.package]
 version = "0.1.2"

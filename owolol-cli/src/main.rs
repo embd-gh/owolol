@@ -9,10 +9,10 @@ use std::time::Instant;
 
 const USAGE: &str = "\
 Usage:
-  owowon-tinker-cli              read SCPI commands from standard input, one per line
-  owowon-tinker-cli COMMAND...   send SCPI commands, print the replies of queries (ending in ?)
-  owowon-tinker-cli csv          print the on-screen waveform as CSV (time_s, ch1_v, ch2_v)
-  owowon-tinker-cli sweep START STOP POINTS [OPTION...]
+  owolol-cli              read SCPI commands from standard input, one per line
+  owolol-cli COMMAND...   send SCPI commands, print the replies of queries (ending in ?)
+  owolol-cli csv          print the on-screen waveform as CSV (time_s, ch1_v, ch2_v)
+  owolol-cli sweep START STOP POINTS [OPTION...]
                                  drive a piezo with the generator at POINTS frequencies from START
                                  to STOP and print gain and phase of the response as CSV
 
@@ -24,10 +24,10 @@ Options of sweep (the reference channel is on the generator's signal, the other 
   log               logarithmic spacing of the frequencies
 
 Examples:
-  owowon-tinker-cli '*IDN?'
-  owowon-tinker-cli ':HORIzontal:SCALe 1ms' ':CH1:SCALe?'
-  owowon-tinker-cli csv > capture.csv
-  owowon-tinker-cli sweep 30k 50k 201 resistor=1k > piezo.csv";
+  owolol-cli '*IDN?'
+  owolol-cli ':HORIzontal:SCALe 1ms' ':CH1:SCALe?'
+  owolol-cli csv > capture.csv
+  owolol-cli sweep 30k 50k 201 resistor=1k > piezo.csv";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {

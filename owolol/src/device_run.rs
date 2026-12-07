@@ -139,6 +139,9 @@ impl DeviceRun {
                 let mut measurements_enabled = false;
                 let mut noise = 1u32;
                 let mut sweep: Option<(Sweep, SimulatedPiezo)> = None;
+                // while stopped, every frame starts from the same noise: the picture stands still
+                let mut stopped_at: Option<u32> = None;
+                let mut dmm_enabled = false;
 
                 loop {
                     loop {
@@ -147,6 +150,17 @@ impl DeviceRun {
                             Ok(OscilloscopeRunCommand::RunSetting(setting)) => match setting {
                                 OscilloscopeRunSetting::SetMeasurementsEnabled(enabled) => {
                                     measurements_enabled = enabled
+                                }
+                                OscilloscopeRunSetting::SetRunning(run) => {
+                                    stopped_at = (!run).then_some(noise);
+                                    head.run_status = if run {
+                                        RunStatus::Triggering
+                                    } else {
+                                        RunStatus::Stopped
+                                    };
+                                }
+                                OscilloscopeRunSetting::SetDmmEnabled(enabled) => {
+                                    dmm_enabled = enabled
                                 }
                                 OscilloscopeRunSetting::StartSweep(config) => {
                                     let mut piezo = SimulatedPiezo::new(config.reference);
@@ -166,6 +180,13 @@ impl DeviceRun {
 
                     head.sample.sampling_rate =
                         SamplingRate(GRID_DIV_SIZE / head.time_base.scale.0);
+                    if let Some(seed) = stopped_at {
+                        noise = seed;
+                    }
+                    if dmm_enabled {
+                        let reading = 3.3 + (noise % 7) as f64 * 1e-3;
+                        let _ = message_tx.blocking_send(OscilloscopeMessage::Dmm(reading));
+                    }
                     let mut random = || {
                         noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
                         (noise >> 8) as f64 / (1 << 24) as f64

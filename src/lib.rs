@@ -95,6 +95,10 @@ pub enum OscilloscopeRunSetting {
     /// Replaces a sweep that is running.
     StartSweep(sweep::SweepConfig),
     StopSweep,
+    /// Run or stop the acquisition, like the Run/Stop key.
+    SetRunning(bool),
+    /// Read the multimeter value along with every waveform.
+    SetDmmEnabled(bool),
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -103,6 +107,8 @@ pub enum OscilloscopeMessage {
     Data(OscilloscopeData),
     Awg(AwgConfig),
     Sweep(sweep::SweepEvent),
+    /// the multimeter reading, in the unit of the mode the multimeter is in
+    Dmm(f64),
 }
 
 #[derive(Debug, Default)]

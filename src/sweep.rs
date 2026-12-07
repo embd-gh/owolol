@@ -139,6 +139,20 @@ impl SweepPoint {
         (degrees + 180.0).rem_euclid(360.0) - 180.0
     }
 
+    /// What [`resonances`] looks at, as a complex number: the transfer from reference to
+    /// response, or with a series resistor the admittance of the piezo in siemens (a resonance is
+    /// a peak in it, on top of what the capacitance of the element lets through).
+    fn value(&self, series_resistor: Option<f64>) -> Complex {
+        let (generator, piezo) = (self.reference.complex(), self.response.complex());
+        match series_resistor {
+            None => divide(piezo, generator),
+            Some(resistor) => divide(
+                (generator.0 - piezo.0, generator.1 - piezo.1),
+                (resistor * piezo.0, resistor * piezo.1),
+            ),
+        }
+    }
+
     /// Impedance of the piezo as `(ohms, degrees)`, for the set-up with a resistor of
     /// `series_resistor` ohms between generator and piezo, the reference channel before the
     /// resistor and the response channel across the piezo: Z = R * Vpiezo / (Vgenerator - Vpiezo).
@@ -620,6 +634,202 @@ pub fn equivalent_circuit(
         .then_some(circuit)
 }
 
+impl EquivalentCircuit {
+    /// Impedance of the circuit at `frequency`, as a complex number in ohms.
+    pub fn impedance(&self, frequency: f64) -> (f64, f64) {
+        let w = TAU * frequency;
+        let branch = (self.r1, w * self.l1 - 1.0 / (w * self.c1));
+        let capacitor = (0.0, -1.0 / (w * self.c0));
+        // the two in parallel: product over sum
+        let product = (
+            branch.0 * capacitor.0 - branch.1 * capacitor.1,
+            branch.0 * capacitor.1 + branch.1 * capacitor.0,
+        );
+        divide(product, (branch.0 + capacitor.0, branch.1 + capacitor.1))
+    }
+
+    /// Hz
+    pub fn resonance(&self) -> f64 {
+        1.0 / (TAU * (self.l1 * self.c1).sqrt())
+    }
+}
+
+/// Parts that fit a source to the piezo at its resonance, where it looks like `r1` with `c0`
+/// across it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Matching {
+    /// henries, across the piezo: cancels `c0` at the resonance
+    pub tuning_inductor: f64,
+    /// An L-network between the source resistance and `r1` (with `c0` tuned out): this inductor
+    /// (henries) in series with the lower of the two resistances, and the capacitor (farads)
+    /// across the higher one. `None` if the two are (nearly) equal already.
+    pub network: Option<(f64, f64)>,
+    /// whether the capacitor of the network goes across the piezo (`r1` is the higher one)
+    pub capacitor_at_piezo: bool,
+}
+
+pub fn matching(circuit: &EquivalentCircuit, source_resistance: f64) -> Matching {
+    let w = TAU * circuit.resonance();
+    let (high, low) = (
+        circuit.r1.max(source_resistance),
+        circuit.r1.min(source_resistance),
+    );
+    let q = (high / low - 1.0).sqrt();
+    Matching {
+        tuning_inductor: 1.0 / (w * w * circuit.c0),
+        network: (q > 0.05).then(|| (q * low / w, q / (w * high))),
+        capacitor_at_piezo: circuit.r1 > source_resistance,
+    }
+}
+
+/// One resonance in a sweep, see [`resonances`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Peak {
+    /// Hz
+    pub frequency: f64,
+    /// How far the curve leaves its baseline at the top: a fraction of the drive for a transfer
+    /// sweep, siemens for an impedance sweep.
+    pub size: f64,
+    /// size of the baseline there, in the same unit
+    pub baseline: f64,
+    /// The frequency over the width at half power. `None` if the sweep does not show both sides
+    /// or its steps are too coarse for this peak: sweep again around it.
+    pub q: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Resonances {
+    /// by frequency
+    pub peaks: Vec<Peak>,
+    /// `(Hz, size)` of what the curve would be without the resonances, per certain point
+    pub baseline: Vec<(f64, f64)>,
+}
+
+/// How many times the typical distance from the baseline a peak has to stand out.
+const PEAK_OVER_NOISE: f64 = 6.0;
+
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    values.get(values.len() / 2).copied().unwrap_or(0.0)
+}
+
+/// All resonances in a sweep, each with its own frequency, size and Q.
+///
+/// What couples electrically from drive to response (or the capacitance of the piezo, in an
+/// impedance sweep) is a smooth curve that the sharp mechanical resonances sit on, and they add
+/// to it with their own phase: a resonance can even show as a dip. So the smooth part, a running
+/// median of the complex values, is subtracted first; what is left are the resonances alone.
+/// In a transfer sweep, a resonance has to be narrower than a tenth of the sweep to be told from
+/// the baseline.
+pub fn resonances(points: &[SweepPoint], series_resistor: Option<f64>) -> Resonances {
+    let mut values: Vec<(f64, Complex)> = points
+        .iter()
+        .filter(|p| !p.uncertain)
+        .map(|p| (p.frequency, p.value(series_resistor)))
+        .filter(|(_, (re, im))| re.is_finite() && im.is_finite())
+        .collect();
+    values.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let n = values.len();
+    if n < 9 {
+        return Resonances::default();
+    }
+
+    let half_window = (n / 8).max(4);
+    let baseline: Vec<Complex> = if series_resistor.is_some() {
+        // A piezo away from its resonances is a capacitor: an admittance that grows with the
+        // frequency, at 90 degrees. Knowing that shape, the resonance may be as wide as it likes.
+        // (its losses are what conducts least in the sweep: a resonance only adds to them)
+        let mut conductances: Vec<f64> = values.iter().map(|(_, v)| v.0).collect();
+        conductances.sort_by(f64::total_cmp);
+        let conductance = conductances[n / 10];
+        let per_hertz = median(values.iter().map(|(f, v)| v.1 / f).collect());
+        values
+            .iter()
+            .map(|(f, _)| (conductance, per_hertz * f))
+            .collect()
+    } else {
+        (0..n)
+            .map(|i| {
+                // as far to one side as to the other, or a slope would shift the median near
+                // the ends
+                let half = half_window.min(i).min(n - 1 - i);
+                let window = &values[i - half..=i + half];
+                (
+                    median(window.iter().map(|(_, v)| v.0).collect()),
+                    median(window.iter().map(|(_, v)| v.1).collect()),
+                )
+            })
+            .collect()
+    };
+    let residual: Vec<f64> = values
+        .iter()
+        .zip(&baseline)
+        .map(|((_, v), b)| (v.0 - b.0).hypot(v.1 - b.1))
+        .collect();
+    let threshold = PEAK_OVER_NOISE * median(residual.clone());
+
+    let mut peaks = Vec::new();
+    for i in 0..n {
+        let top = residual[i];
+        // The lowest point on the way to a higher one, on either side: a real resonance stands
+        // far above both, a ripple on the flank of another one does not.
+        let valley = |outward: &mut dyn Iterator<Item = usize>| {
+            let mut lowest = top;
+            for j in outward {
+                if residual[j] > top {
+                    return Some(lowest);
+                }
+                lowest = lowest.min(residual[j]);
+            }
+            None
+        };
+        let left = valley(&mut (0..i).rev());
+        let right = valley(&mut (i + 1..n));
+        let is_highest_nearby =
+            (i == 0 || residual[i - 1] <= top) && (i + 1 == n || residual[i + 1] < top);
+        let base = left.into_iter().chain(right).fold(0.0, f64::max);
+        if !is_highest_nearby || top <= threshold || top - base < top / 2.0 || top == 0.0 {
+            continue;
+        }
+
+        // where what is left of the curve crosses half power, going outward from the top
+        let crossing = |outward: &mut dyn Iterator<Item = usize>| {
+            let level = top / 2f64.sqrt();
+            let mut inner = i;
+            for outer in outward {
+                if residual[outer] <= level {
+                    let fraction = (residual[inner] - level) / (residual[inner] - residual[outer]);
+                    return Some(values[inner].0 + (values[outer].0 - values[inner].0) * fraction);
+                }
+                inner = outer;
+            }
+            None
+        };
+        let below = crossing(&mut (0..i).rev());
+        let above = crossing(&mut (i + 1..n));
+        peaks.push(Peak {
+            frequency: values[i].0,
+            size: top,
+            baseline: baseline[i].0.hypot(baseline[i].1),
+            // a top of one or two points is narrower than the sweep can show
+            q: below
+                .zip(above)
+                .filter(|(below, above)| {
+                    above - below >= values[(i + 1).min(n - 1)].0 - values[i.saturating_sub(1)].0
+                })
+                .map(|(below, above)| values[i].0 / (above - below)),
+        });
+    }
+    Resonances {
+        peaks,
+        baseline: values
+            .iter()
+            .zip(&baseline)
+            .map(|((frequency, _), b)| (*frequency, b.0.hypot(b.1)))
+            .collect(),
+    }
+}
+
 /// One row per point. With a series resistor the impedance columns are added.
 pub fn csv(points: &[SweepPoint], series_resistor: Option<f64>) -> String {
     let mut out = String::from("frequency_hz,reference_v,response_v,gain_db,phase_deg");
@@ -690,16 +900,14 @@ impl SimulatedPiezo {
 
     /// Impedance of the piezo at `frequency`, as a complex number in ohms.
     pub fn impedance(frequency: f64) -> (f64, f64) {
-        let w = TAU * frequency;
-        let l1 = 1.0 / ((TAU * Self::RESONANCE).powi(2) * Self::C1);
-        let branch = (Self::R1, w * l1 - 1.0 / (w * Self::C1));
-        let capacitor = (0.0, -1.0 / (w * Self::C0));
-        // the two in parallel: product over sum
-        let product = (
-            branch.0 * capacitor.0 - branch.1 * capacitor.1,
-            branch.0 * capacitor.1 + branch.1 * capacitor.0,
-        );
-        divide(product, (branch.0 + capacitor.0, branch.1 + capacitor.1))
+        EquivalentCircuit {
+            c0: Self::C0,
+            r1: Self::R1,
+            l1: 1.0 / ((TAU * Self::RESONANCE).powi(2) * Self::C1),
+            c1: Self::C1,
+            q: 0.0,
+        }
+        .impedance(frequency)
     }
 
     fn samples(&mut self, channel: Channel) -> ArrayVec<u8, 1024> {
@@ -1118,6 +1326,101 @@ mod tests {
         // a sweep that does not reach 3 dB down on both sides has no Q
         assert_eq!(resonance(&points[190..211]).unwrap().q, None);
         assert_eq!(resonance(&[]), None);
+    }
+
+    #[test]
+    fn resonances_are_found_on_a_baseline_each_with_its_q() {
+        // electrical coupling that rises slowly with a phase lead, and two mechanical resonances
+        // that add to it with a phase of their own: 150 kHz (Q 1500) and 175 kHz (Q 500)
+        let modes = [(150e3, 1500.0, 0.05, 2.0), (175e3, 500.0, 0.02, -1.0)];
+        let points: Vec<SweepPoint> = (0..2001)
+            .map(|i| {
+                let frequency = 140e3 + 20.0 * i as f64;
+                let size = 0.03 * (frequency / 150e3).sqrt();
+                let mut value = (size * 0.6f64.cos(), size * 0.6f64.sin());
+                for (f0, q, top, phase) in modes {
+                    let detuning: f64 = q * (frequency / f0 - f0 / frequency);
+                    let (re, im) = divide((top, 0.0), (1.0, detuning));
+                    value.0 += re * f64::cos(phase) - im * f64::sin(phase);
+                    value.1 += re * f64::sin(phase) + im * f64::cos(phase);
+                }
+                // a little noise, the same on every run
+                let noise = 2e-4 * ((i * 7919 % 13) as f64 / 13.0 - 0.5);
+                SweepPoint {
+                    frequency,
+                    reference: Phasor {
+                        amplitude: 1.0,
+                        phase: 0.0,
+                    },
+                    response: Phasor {
+                        amplitude: value.0.hypot(value.1) + noise,
+                        phase: value.1.atan2(value.0),
+                    },
+                    uncertain: false,
+                }
+            })
+            .collect();
+
+        let found = resonances(&points, None);
+        assert_eq!(found.peaks.len(), 2, "{:?}", found.peaks);
+        for (peak, (f0, q, top, _)) in found.peaks.iter().zip(modes) {
+            assert!((peak.frequency - f0).abs() <= 20.0, "{peak:?}");
+            assert!((peak.size / top - 1.0).abs() < 0.05, "{peak:?}");
+            assert!((peak.q.unwrap() / q - 1.0).abs() < 0.15, "{peak:?}");
+            assert!((peak.baseline / 0.03 - 1.0).abs() < 0.1, "{peak:?}");
+        }
+        assert_eq!(found.baseline.len(), points.len());
+
+        // too few points to tell anything
+        assert_eq!(resonances(&points[..5], None), Resonances::default());
+    }
+
+    #[test]
+    fn resonance_of_the_simulated_piezo_from_its_admittance() {
+        let resonance = |config| {
+            let (points, _) = run(config);
+            let found = resonances(&points, Some(SimulatedPiezo::SERIES_RESISTOR));
+            let [peak] = found.peaks.as_slice() else {
+                panic!("{:?}", found.peaks);
+            };
+            *peak
+        };
+        // steps of 100 Hz find it, but are as wide as the resonance itself: no Q
+        let peak = resonance(config());
+        assert!((peak.frequency - SimulatedPiezo::RESONANCE).abs() <= 100.0);
+        assert_eq!(peak.q, None);
+
+        // a fine sweep around it
+        let peak = resonance(SweepConfig {
+            start: 39e3,
+            stop: 41e3,
+            ..config()
+        });
+        // at its top the resonant branch adds 1/R1 = 1/50 ohm; Q = w L1 / R1 = 398
+        assert!((peak.size * 50.0 - 1.0).abs() < 0.1, "{peak:?}");
+        assert!((peak.q.unwrap() / 398.0 - 1.0).abs() < 0.25, "{peak:?}");
+    }
+
+    #[test]
+    fn matching_network_for_the_equivalent_circuit() {
+        let circuit = EquivalentCircuit {
+            c0: 2e-9,
+            r1: 200.0,
+            l1: 1.0 / ((TAU * 40e3).powi(2) * 0.2e-9),
+            c1: 0.2e-9,
+            q: 100.0,
+        };
+        assert!((circuit.resonance() - 40e3).abs() < 1e-6);
+        let w = TAU * 40e3;
+        let found = matching(&circuit, 50.0);
+        // the inductor resonates with C0 at 40 kHz
+        assert!((w * w * found.tuning_inductor * circuit.c0 - 1.0).abs() < 1e-9);
+        // 50 -> 200 ohms: Q = sqrt(3), 86.6 ohms in series and 115.5 ohms across the piezo
+        let (inductor, capacitor) = found.network.unwrap();
+        assert!((w * inductor - 86.60).abs() < 0.01);
+        assert!((1.0 / (w * capacitor) - 115.47).abs() < 0.01);
+        assert!(found.capacitor_at_piezo);
+        assert_eq!(matching(&circuit, 200.0).network, None);
     }
 
     #[test]

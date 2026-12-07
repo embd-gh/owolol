@@ -2,7 +2,8 @@
 
 A desktop program and a command line tool for the Owon HDS200 series of handheld oscilloscopes
 with built-in waveform generator. It is a fork of [owowon](https://github.com/seritools/owowon) by
-seritools; the programs and the library inside are still called `owowon`.
+seritools. The programs are `owolol` (the window) and `owolol-cli` (the command line); the
+library underneath keeps the name `owowon`.
 
 ![The program showing two channels, with the knobs for scales, positions and trigger at the right](docs/screenshot.png)
 
@@ -12,7 +13,9 @@ seritools; the programs and the library inside are still called `owowon`.
   updates depends on the firmware: up to ~100 readings per second with the older one according to
   the original author, about 8 (one channel) or 4 (two channels) with V11.1.2, see
   [below](#this-fork-and-the-newer-firmware).
-- More measurements (see [limitations](#limitations) below)
+- Measurements worked out from every waveform ("Measure"): peak to peak, maximum, minimum, mean,
+  RMS, frequency, period, duty cycle, rise time, and the phase between the channels. Hover over
+  one for its lowest, mean and highest value so far; click it to plot it over time ("Trend").
 - Almost everything needed for everyday usage is controllable through the UI:
   - Auto function
   - Channel enablement
@@ -20,20 +23,27 @@ seritools; the programs and the library inside are still called `owowon`.
   - Acquisition mode, Sample depth
   - Per channel: Vertical offset, scale, probe attenuation, coupling
   - Trigger: Source, level (see [limitations](#limitations) below), mode, triggering edge, coupling
-  - Measurements
   - Function generator (see [limitations](#limitations) below)
+  - Run/stop
 - CSV export of the on-screen waveform ("save CSV" in the top bar, written to the working directory)
-- FFT view ("FFT" in the top bar): Hann window, dBV RMS, optionally averaged over the last "avg"
-  frames to lower the noise floor. Computed from the 300 on-screen samples,
-  so it only has 149 frequency bins up to half the on-screen sample rate (12.5 / time base).
+- A picture of the window ("save PNG")
+- FFT view ("FFT" in the top bar): dBV RMS, optionally averaged over the last "avg" frames to
+  lower the noise floor, with a choice of window, the highest peaks labelled and the harmonic
+  distortion of the strongest component. Computed from the 300 on-screen samples, so it only has
+  149 frequency bins up to half the on-screen sample rate (12.5 / time base).
+- XY view ("XY"): CH2 against CH1
+- Display tools (see [Tools](#tools)): cursors, averaging, persistence, a math trace, reference
+  waveforms, a mask test, saved set-ups
+- The multimeter reading ("DMM"), see [limitations](#limitations)
 
 - Knobs that respond at once, with a preview of the waveform until the oscilloscope has caught up
   (see [Knobs](#knobs))
-- Frequency sweeps with the built-in generator, for testing piezo elements (see
-  [Piezo sweep](#piezo-sweep))
+- Frequency sweeps and pulse tests with the built-in generator, for testing piezo elements (see
+  [Piezo sweep](#piezo-sweep) and [Piezo pulse test](#piezo-pulse-test))
 - A command line tool for scripts (see [Command line](#command-line))
 
-Note: DMM readout/control support is technically possible, but currently not implemented.
+The 300 screen columns are all the oscilloscope sends: there is no deep-memory download, so no
+zooming into a capture and no decoding of serial protocols.
 
 ![The FFT view below the waveform, showing the harmonics of a square wave](docs/fft.png)
 
@@ -43,7 +53,7 @@ Linux: allow access to the oscilloscope without root, then replug it:
 
 ```sh
 sudo cp 70-owon-hds.rules /etc/udev/rules.d/ && sudo udevadm control --reload
-cargo run --release -p owowon-gui
+cargo run --release -p owolol
 ```
 
 Windows: the device needs the WinUSB driver, e.g. via [Zadig](https://zadig.akeo.ie/)
@@ -55,8 +65,30 @@ The side panel has knobs for the scales, positions and the trigger level. Turn o
 mouse wheel over it or by dragging it up/down. For the position knobs, `Ctrl` gives finer and
 `Shift` coarser steps. The boxes below the knobs still allow picking or typing an exact value.
 
-No oscilloscope at hand? `cargo run -p owowon-gui -- --demo` (or the "Demo" button on the device
+No oscilloscope at hand? `cargo run -p owolol -- --demo` (or the "Demo" button on the device
 selection screen) shows simulated signals.
+
+"Help" at the left of the top bar explains the controls in the program itself, including what
+the mouse wheel does with `Ctrl`, `Alt` and `Shift`.
+
+## Tools
+
+The side panel has two pages. "Scope" has the Auto button and the knobs; "Tools" has what follows, the generator and
+the piezo tests.
+
+- **Cursors**: two for time, two for voltage, or both. Drag in the waveform to move the nearest
+  one. The corner of the plot shows their positions, the differences and 1/Δt.
+- **Average**: the waveform as the average of the last so many frames, to see a repeating signal
+  through the noise. It needs a stable trigger. The measurements use the averaged waveform.
+- **Persist**: the last so many frames stay visible, dimmed, to see jitter and rare shapes.
+- **Math**: CH1 + CH2, CH1 − CH2, CH1 × CH2, the integral or the derivative of CH1, as a third
+  trace with its own scale (shown in the corner of the plot).
+- **Reference**: "Store" keeps the waveforms as they are, dashed, to compare what comes after with
+  them. They follow changes of scale and position.
+- **Mask**: counts the frames that stay within a distance of the reference (passed) and the ones
+  that do not (failed), optionally stopping the acquisition at the first failure. The scales have
+  to stay as they were when the reference was stored.
+- **Set-ups**: scales, positions and trigger settings under a name, kept between sessions.
 
 ## Piezo sweep
 
@@ -67,13 +99,11 @@ that shows a few periods and ranges both channels so that the signals are large 
 
 ![An impedance sweep of a piezo: the dip is its resonance, the peak its anti-resonance, with the phase below](docs/sweep.png)
 
-Two set-ups (in the GUI under "Piezo sweep" in the side panel; "Drive on" is the channel on the
-generator's signal, by default CH1):
+Two set-ups (in the GUI on the "Tools" page of the side panel, under "Frequency sweep"; "Drive
+on" is the channel on the generator's signal, by default CH1):
 
 - **Transfer**, to send through a structure and receive: generator → driven piezo and CH1; CH2 on
-  the receiving piezo. The result is the gain (CH2 relative to CH1, in dB) and the phase. The
-  program reports the peak, and its Q factor if the sweep covers 3 dB below the peak on both
-  sides.
+  the receiving piezo. The result is the gain (CH2 relative to CH1, in dB) and the phase.
 - **Impedance**, for one piezo: generator → resistor → piezo → ground; CH1 on the generator, CH2
   across the piezo. With the value of the resistor the result is the impedance of the piezo. It
   is lowest at the resonance and highest at the anti-resonance; the program reports both and the
@@ -83,14 +113,30 @@ generator's signal, by default CH1):
   If the sweep starts below the resonance and ends above the anti-resonance, it also gives the
   equivalent circuit of the piezo to design a driver or receiver for: its capacitance C0, in
   parallel with a series branch R1, L1, C1 for the mechanical resonance, and the quality factor.
+  The curve of that circuit is drawn over the measurement (dashed, orange) to show how well it
+  fits. For the driver resistance entered under "Source Ω", it also gives the inductor that tunes
+  C0 out and an L-network that matches the source to R1.
 
-"Keep" holds a curve in gray to compare the next sweep with: a piezo before and after gluing it
-on, or a good mounting next to a suspect one. Bonding shifts and damps the resonances, a loose or
+**Resonances.** What couples over electrically is a smooth baseline (dashed, gray) that the
+sharp mechanical resonances sit on, each adding with a phase of its own, so the height of the
+curve alone says little. The program subtracts the baseline and lists the resonances that are
+left, the largest eight, with frequency, Q (from the width at half power) and size: in a transfer
+sweep as a part of the drive signal, in an impedance sweep as the resistance the resonance adds.
+"Q ?" means that the steps of the sweep are too coarse for that resonance. "zoom" sweeps finely
+around one and puts the result into the curve; "Zoom in on all of them" does that for the whole
+list.
+
+**Tracking.** "Repeat, tracking the largest resonance" sweeps again and again, each time centered
+on the largest resonance, and plots its frequency over time: while glue cures, with temperature
+or under load. "Save CSV" then also writes that history.
+
+"Keep as" holds a curve under a name to compare later sweeps with, as many as you like: a piezo
+before and after gluing it on, or a good mounting next to a suspect one. Bonding shifts and damps the resonances, a loose or
 cracked piezo shows a different pattern, and clamping lowers the coupling factor. "Save CSV"
 writes the points to the working directory. Points where a signal stayed cut off or too small
 are shown in red and left out of the figures.
 
-The same from the command line: `owowon-tinker-cli sweep 30k 50k 201 resistor=1k > piezo.csv`
+The same from the command line: `owolol-cli sweep 30k 50k 201 resistor=1k > piezo.csv`
 (see `--help` for the options).
 
 Things to know:
@@ -104,20 +150,37 @@ Things to know:
 - Without a device, "Demo" has a simulated piezo (resonance at 40 kHz) behind a 1 kΩ resistor to
   try this on.
 
+## Piezo pulse test
+
+On the "Tools" page under "Pulse test". "Set up" puts a slow square wave on the generator and the
+trigger on its rising edge: every edge is a step that makes the piezo ring. From the other
+channel the program reads:
+
+- **Ring-down**: how long the oscillation takes to fall to 1/e, and from that the Q of the
+  resonance (Q = π · f · time), without a sweep. A slow time base shows the decay; the frequency
+  is read from the waveform when the time base is fast enough to show the periods, and remembered,
+  or it can be typed in.
+- **Time of flight**: when the pulse arrives at a second piezo (marked with a green line), and
+  the speed of sound for the distance you enter. "Skip" ignores the first moments, where
+  electrical crosstalk arrives at once.
+
+This has been tested on simulated waveforms only, not yet on a real piezo.
+
 ## Command line
 
-`owowon-tinker-cli` talks to the oscilloscope without the GUI:
+`owolol-cli` talks to the oscilloscope without the GUI:
 
 ```sh
-cargo run -p owowon-tinker-cli -- '*IDN?'                  # send SCPI commands, print replies
-cargo run -p owowon-tinker-cli -- ':HORIzontal:SCALe 1ms' ':CH1:SCALe?'
-cargo run -p owowon-tinker-cli -- csv > capture.csv        # on-screen waveform as CSV
-cargo run -p owowon-tinker-cli                             # interactive, replies as hex dumps
+cargo run -p owolol-cli -- '*IDN?'                  # send SCPI commands, print replies
+cargo run -p owolol-cli -- ':HORIzontal:SCALe 1ms' ':CH1:SCALe?'
+cargo run -p owolol-cli -- csv > capture.csv        # on-screen waveform as CSV
+cargo run -p owolol-cli                             # interactive, replies as hex dumps
 ```
 
 ## Keyboard Shortcuts
 
 - Toggle measurements: `M`
+- Cursors: drag in the waveform
 - Horizontal zoom in/out (time base): `PageUp`/`PageDown` or mouse wheel up/down over the waveform
   - with `Ctrl`: vertical zoom in/out (voltage scale). This affects Ch1 (or Ch2 if Ch1 is
     disabled). Press `Alt` to force `Ch2` (if enabled).
@@ -178,15 +241,15 @@ work, with more or fewer quirks than listed here.
 - Only the trigger modes `Auto` and `Single` work properly. `Normal` fails to transmit (and render
   on the oscilloscope screen) the signal data after entering trigger status and leaving it again. It
   seems that the transition between `Trig` and `Ready` causes the device to misbehave.
-- There is no software way to re-arm the trigger in `Single` mode, you have to press the play/pause
-  button on the device.
+- There is no known software way to re-arm the trigger in `Single` mode, you have to press the
+  play/pause button on the device. (Whether the run/stop command does it is not tested.)
 - Setting negative trigger levels will cause it to apply incorrectly, but reading it out will return
   an overflowed value (4295V, probably some sign issue with u32 - 4,294,967,295), so you'll have to
   manually type the value in, and the trigger level visualization will not work. When setting the
   trigger level through the device itself, it reads out correctly.
-- Most measurements only reliably work inside the area that matches the screen, not the full
-  measured area.
-  - I wouldn't necessarily trust the measurements that aren't displayed on the device itself.
+- The measurements are worked out from the 300 screen columns, not from the oscilloscope's
+  memory: timing is as fine as the screen is, and needs at least two rising edges on the screen
+  and a signal of a fifth of a division.
 - Function generator
   - The `:FUNCtion?` call to get the currently active function never returns AttALT, StairDn,
   StairUD, StairUp, Besselj, Bessely, Sinc and instead returns `AmpALT` for these. Setting these
@@ -196,4 +259,7 @@ work, with more or fewer quirks than listed here.
   - `:FUNCtion:AMPLitude?`/`:FUNCtion:OFFSet?` return values mis-scaled by a factor of 1000 (=
     effectively in Millivolts), worked around in software
   - I haven't bothered adding support for the parameters of all function generator modes so far.
-- The DMM (multimeter) is also controllable through USB (undocumented), but not implemented yet.
+- The multimeter reading ("DMM") uses a query that is not in Owon's document. On a HDS272S it
+  answers with a number; it has not been compared with a real voltage yet. The value comes
+  without its unit, and switching the multimeter's mode is not implemented.
+- Run/stop is not in Owon's document either; it works on a HDS272S with V11.1.2.

@@ -63,22 +63,50 @@ pub(crate) fn ui(app: &mut OwowonApp, ui: &mut Ui, command_tx: &Commands) {
     let modifiers = ui.input(|input| input.modifiers);
 
     ui.add_space(ui.style().spacing.item_spacing.y);
+    // Two pages, so that the knobs stay in reach without scrolling past everything else.
     ui.columns(2, |cols| {
-        cols[0].vertical_centered_justified(|ui| {
-            if ui
-                .button("Auto")
-                .on_hover_text("Let the oscilloscope pick the scales and the trigger")
-                .clicked()
-            {
-                command_tx.run_auto();
-            }
-        });
-        cols[1].vertical_centered_justified(|ui| {
-            let enabled = app.osc_ui_state.measurements.is_some();
-            if ui.add(Button::new("Measure").selected(enabled)).clicked() {
-                command_tx.set_measurements_enabled(!enabled);
-            }
-        });
+        for (col, (tab, text, hint)) in cols.iter_mut().zip([
+            (
+                SideTab::Scope,
+                "Scope",
+                "Scales, positions, trigger and acquisition",
+            ),
+            (
+                SideTab::Tools,
+                "Tools",
+                "Cursors and other display tools, generator, piezo tests, saved set-ups",
+            ),
+        ]) {
+            col.vertical_centered_justified(|ui| {
+                ui.selectable_value(&mut app.side_tab, tab, text)
+                    .on_hover_text(hint);
+            });
+        }
+    });
+    if app.side_tab == SideTab::Tools {
+        tools_page(app, ui, command_tx);
+        return;
+    }
+
+    // big and first on the page: the way out of any setting that shows nothing
+    let auto = Button::new(
+        RichText::new("AUTO")
+            .size(18.0)
+            .strong()
+            .color(Color32::from_rgb(150, 225, 165)),
+    )
+    // muted: easy to find without shouting
+    .fill(Color32::from_rgb(34, 58, 42))
+    .stroke(Stroke::new(1.0, Color32::from_rgb(70, 130, 85)))
+    .min_size(vec2(0.0, 40.0));
+    ui.vertical_centered_justified(|ui| {
+        if ui
+            .add(auto)
+            .on_hover_text("Let the oscilloscope pick the scales and the trigger for the signal")
+            .clicked()
+        {
+            command_tx.run_auto();
+        }
     });
 
     section(
@@ -160,6 +188,30 @@ pub(crate) fn ui(app: &mut OwowonApp, ui: &mut Ui, command_tx: &Commands) {
         },
     );
 
+    caption(
+        ui,
+        "Turn a knob by scrolling over it or dragging it up/down.\n\
+         Position knobs: Ctrl = fine, Shift = coarse.",
+    );
+}
+
+/// Which page of the side panel is shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SideTab {
+    #[default]
+    Scope,
+    Tools,
+}
+
+fn tools_page(app: &mut OwowonApp, ui: &mut Ui, command_tx: &Commands) {
+    section(
+        ui,
+        "DISPLAY",
+        GENERAL_COLOR,
+        |_| {},
+        |ui| app.tools.panel(ui, &app.osc_ui_state),
+    );
+
     section(
         ui,
         "GENERATOR",
@@ -174,19 +226,71 @@ pub(crate) fn ui(app: &mut OwowonApp, ui: &mut Ui, command_tx: &Commands) {
 
     section(
         ui,
-        "PIEZO SWEEP",
+        "PIEZO",
         GENERAL_COLOR,
         |_| {},
         |ui| {
             ui.collapsing("Frequency sweep", |ui| app.sweep.panel(ui, command_tx));
+            // only shown while its panel is open
+            app.pulse.marker = None;
+            ui.collapsing("Pulse test", |ui| {
+                app.pulse
+                    .panel(ui, &app.osc_ui_state, &app.tools, command_tx)
+            });
         },
     );
 
-    caption(
+    section(
         ui,
-        "Turn a knob by scrolling over it or dragging it up/down.\n\
-         Position knobs: Ctrl = fine, Shift = coarse.",
+        "SET-UPS",
+        GENERAL_COLOR,
+        |_| {},
+        |ui| setups_ui(app, ui, command_tx),
     );
+}
+
+/// Scales, positions and trigger settings under a name, kept between sessions.
+fn setups_ui(app: &mut OwowonApp, ui: &mut Ui, command_tx: &Commands) {
+    ui.horizontal(|ui| {
+        let save = ui
+            .button("Save as")
+            .on_hover_text("Keep the scales, positions and trigger settings as they are now")
+            .clicked();
+        ui.add(
+            TextEdit::singleline(&mut app.setup_name)
+                .hint_text("name")
+                .desired_width(f32::INFINITY),
+        );
+        let name = app.setup_name.trim();
+        if save && !name.is_empty() {
+            let setup = super::setups::Setup::of(name.to_owned(), &app.osc_ui_state.head);
+            let setups = &mut app.persistent_state.setups;
+            // the same name again replaces the earlier one
+            setups.retain(|existing| existing.name != setup.name);
+            setups.push(setup);
+            app.setup_name.clear();
+        }
+    });
+    let mut forget = None;
+    for (index, setup) in app.persistent_state.setups.iter().enumerate() {
+        ui.horizontal(|ui| {
+            if ui
+                .button(&setup.name)
+                .on_hover_text("Bring this set-up back")
+                .clicked()
+            {
+                for command in setup.commands() {
+                    command_tx.send(command);
+                }
+            }
+            if ui.small_button("×").on_hover_text("Forget it").clicked() {
+                forget = Some(index);
+            }
+        });
+    }
+    if let Some(index) = forget {
+        app.persistent_state.setups.remove(index);
+    }
 }
 
 /// A framed block of controls with a colored title, like the areas of a front panel.

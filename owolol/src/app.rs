@@ -11,17 +11,18 @@ use crate::{
     selectable_label_full_width::SelectableLabelFullWidth,
 };
 use egui::{
-    vec2, Align, Color32, Context, Direction, FontFamily, FontId, Label, Layout, Modifiers,
+    vec2, Align, Button, Color32, ComboBox, Context, FontFamily, FontId, Layout, Modifiers,
     RichText, Rounding, ScrollArea, Stroke, TextStyle, Ui,
 };
 use owowon::{
     data::{
         awg::{AwgConfig, AWG_MODES},
         head::{Channel, DataHeader, RunStatus},
-        measurement::Measurements,
     },
     device::Device,
+    scaled_number::ScaledNumber,
     InitialDeviceRunConfig, OscilloscopeCommand, OscilloscopeMessage, OscilloscopeRunCommand,
+    OscilloscopeRunSetting,
 };
 use std::{
     fmt::Write,
@@ -30,11 +31,23 @@ use std::{
 
 mod analysis;
 mod cmds;
+mod help;
+mod measure;
 mod plot;
+mod pulse;
+mod setups;
 mod shortcuts;
 mod side_panel;
 mod sweep_ui;
+mod tools;
 mod utils;
+
+/// Peak-to-peak size in screen units below which a waveform is noise as far as frequency, duty
+/// cycle and rise time go.
+const MEASURABLE_SWING: f64 = 5.0;
+
+/// A trend holds this many values at most; then the older half goes.
+const TREND_LENGTH: usize = 100_000;
 
 /// How long a waveform that fit on the screen is good for previews of one that does not: the
 /// signal may have changed since.
@@ -110,8 +123,20 @@ pub struct OscilloscopeUiState {
     ch1_data: Vec<u8>,
     ch2_data: Vec<u8>,
     spectra: [analysis::Spectrum; 2],
-    measurements: Option<[Measurements; 2]>,
     acquisition_duration: Duration,
+}
+
+/// What the lower half of the window shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub enum LowerView {
+    #[default]
+    None,
+    Fft,
+    /// CH2 against CH1
+    Xy,
+    /// a measurement over time
+    Trend,
+    Sweep,
 }
 
 #[derive(Default, serde::Deserialize, serde::Serialize)]
@@ -119,9 +144,11 @@ pub struct OscilloscopeUiState {
 pub struct PersistentState {
     selected_device: Option<String>,
     measurements_enabled: bool,
-    show_fft: bool,
+    view: LowerView,
     /// number of frames the FFT is averaged over
     fft_average: u32,
+    fft_window: analysis::Window,
+    setups: Vec<setups::Setup>,
 }
 
 #[derive(Default)]
@@ -144,8 +171,27 @@ pub struct OwowonApp {
     trigger_level_string: String,
     trigger_knob: side_panel::TriggerKnob,
     sweep: sweep_ui::SweepUi,
+    pulse: pulse::PulseUi,
+    tools: tools::Tools,
+    setup_name: String,
+    side_tab: side_panel::SideTab,
 
     osc_ui_state: OscilloscopeUiState,
+    /// per channel, what was measured in the last frame
+    readings: [Option<measure::Reading>; 2],
+    /// of CH2 relative to CH1, in degrees
+    phase: Option<f64>,
+    /// per channel and [`measure::Quantity`], over the frames since "Measure" was switched on
+    statistics: [[measure::Statistics; measure::Quantity::ALL.len()]; 2],
+    /// the measurement that is plotted over time, and its values as `[seconds, value]`
+    trend_of: Option<(usize, measure::Quantity)>,
+    trend: Vec<[f64; 2]>,
+    trend_start: Option<Instant>,
+    /// the multimeter reading, while that is switched on
+    dmm: Option<f64>,
+    dmm_enabled: bool,
+    show_help: bool,
+    show_about: bool,
 
     last_device_error: Option<String>,
     /// result of the last CSV export, shown in the top bar
@@ -192,7 +238,16 @@ impl OwowonApp {
 impl eframe::App for OwowonApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.update_device_run();
-        self.persistent_state.measurements_enabled = self.osc_ui_state.measurements.is_some();
+        // the reply to "save PNG"
+        let screenshot = ctx.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(image) = screenshot {
+            self.last_export = Some(save_png(&image));
+        }
         let command_tx = match &mut self.device_run {
             DeviceRunState::Running(run) => Some(run.command_channel().clone()),
             _ => None,
@@ -209,13 +264,28 @@ impl eframe::App for OwowonApp {
                 ScrollArea::vertical().show(ui, |ui| side_panel::ui(self, ui, &command_tx));
             });
 
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| self.top_panel_ui(ui));
+        egui::Window::new("Help")
+            .open(&mut self.show_help)
+            .default_pos([40.0, 70.0])
+            .default_width(460.0)
+            .default_height(560.0)
+            .vscroll(true)
+            .show(ctx, help::ui);
+        egui::Window::new("About")
+            .open(&mut self.show_about)
+            .default_pos([40.0, 70.0])
+            .resizable(false)
+            .show(ctx, help::about);
 
-        if let Some(measurements) = &self.osc_ui_state.measurements {
-            egui::TopBottomPanel::bottom("bottom_bar").show(ctx, |ui| {
-                ui.set_enabled(self.device_run.is_running());
-                bottom_panel_ui(ui, &self.osc_ui_state.head, measurements);
-            });
+        // starting a sweep brings its plots up
+        if std::mem::take(&mut self.sweep.show) {
+            self.persistent_state.view = LowerView::Sweep;
+        }
+
+        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| self.top_panel_ui(ui, &command_tx));
+
+        if self.persistent_state.measurements_enabled && self.device_run.is_running() {
+            egui::TopBottomPanel::bottom("bottom_bar").show(ctx, |ui| self.bottom_panel_ui(ui));
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -305,7 +375,8 @@ impl OwowonApp {
         let plot_hovered = self.plot_hovered;
         ctx.input_mut(|input| {
             if input.consume_shortcut(&TOGGLE_MEASUREMENT) {
-                cmd.toggle_measurements(&self.osc_ui_state);
+                self.persistent_state.measurements_enabled ^= true;
+                self.statistics = Default::default();
             }
 
             let ch = if !head.channel_enabled(Channel::Ch2) {
@@ -410,8 +481,9 @@ impl OwowonApp {
             DeviceRun::new(
                 d,
                 ctx,
+                // the measurements are worked out here, see `measure`
                 InitialDeviceRunConfig {
-                    measurements_enabled: self.persistent_state.measurements_enabled,
+                    measurements_enabled: false,
                 },
             )
         }) {
@@ -429,6 +501,7 @@ impl OwowonApp {
     fn update_device_run(&mut self) {
         self.device_run.update();
 
+        let mut new_frame = false;
         match &mut self.device_run {
             DeviceRunState::Stopped => self.sweep.stopped(),
             DeviceRunState::Error(e) => {
@@ -436,10 +509,8 @@ impl OwowonApp {
                 self.device_run = DeviceRunState::Stopped;
             }
             DeviceRunState::Running(run) => {
-                let channel = run.message_channel();
-
                 // everything that arrived: one frame can come with several messages
-                while let Ok(message) = channel.try_recv() {
+                while let Ok(message) = run.message_channel().try_recv() {
                     match message {
                         OscilloscopeMessage::Data(data) => {
                             let mut target = data.signal_data.header;
@@ -449,51 +520,248 @@ impl OwowonApp {
                                 Instant::now(),
                             );
                             let state = &mut self.osc_ui_state;
-                            let average = self.persistent_state.fft_average;
-                            update_osc_ui_state(state, data, target, average);
+                            let persistent = &self.persistent_state;
+                            let fft = (persistent.fft_average, persistent.fft_window);
+                            update_osc_ui_state(state, data, target, fft);
+                            if self.tools.on_frame(&self.osc_ui_state) {
+                                let stop = OscilloscopeRunSetting::SetRunning(false);
+                                let _ = run.command_channel().send(stop.into());
+                            }
+                            new_frame = true;
                         }
                         OscilloscopeMessage::Awg(awg_config) => {
                             update_awg_state(&mut self.awg_state, awg_config)
                         }
-                        OscilloscopeMessage::Sweep(event) => self.sweep.on_event(event),
+                        OscilloscopeMessage::Sweep(event) => {
+                            if let Some(next) = self.sweep.on_event(event) {
+                                let start = OscilloscopeRunSetting::StartSweep(next);
+                                let _ = run.command_channel().send(start.into());
+                            }
+                        }
+                        OscilloscopeMessage::Dmm(value) => self.dmm = Some(value),
                     }
+                }
+            }
+        }
+        if new_frame {
+            self.update_readings();
+        }
+    }
+
+    /// Measures the waveforms that just arrived.
+    fn update_readings(&mut self) {
+        let state = &self.osc_ui_state;
+        for ch in 0..2 {
+            let values = self.tools.values(ch, state);
+            let info = state.captured_head[ch].channels[ch];
+            let volts = |y: f64| (y - info.offset as f64) * info.scale_per_unit();
+            let (max, min) = values.iter().fold((f64::MIN, f64::MAX), |(max, min), &v| {
+                (max.max(v), min.min(v))
+            });
+            self.readings[ch] = measure::measure(
+                &self.tools.volts(ch, state),
+                (volts(max), volts(min)),
+                analysis::seconds_per_sample(&state.captured_head[ch]),
+                // a fifth of a division
+                MEASURABLE_SWING * info.scale_per_unit(),
+            );
+        }
+        self.phase = match &self.readings {
+            [Some(ch1), Some(ch2)] => measure::phase(ch1, ch2),
+            _ => None,
+        };
+
+        if !self.persistent_state.measurements_enabled {
+            return;
+        }
+        let seconds = self
+            .trend_start
+            .get_or_insert_with(Instant::now)
+            .elapsed()
+            .as_secs_f64();
+        for (ch, reading) in self.readings.iter().enumerate() {
+            let Some(reading) = reading else { continue };
+            for (index, quantity) in measure::Quantity::ALL.into_iter().enumerate() {
+                let Some(value) = quantity.of(reading, self.phase.filter(|_| ch == 1)) else {
+                    continue;
+                };
+                self.statistics[ch][index].add(value);
+                if self.trend_of == Some((ch, quantity)) {
+                    if self.trend.len() >= TREND_LENGTH {
+                        self.trend.drain(..TREND_LENGTH / 2);
+                    }
+                    self.trend.push([seconds, value]);
                 }
             }
         }
     }
 
-    fn top_panel_ui(&mut self, ui: &mut Ui) {
-        if !self.device_run.is_running() {
-            return;
-        }
-
-        let head = &self.osc_ui_state.head;
-
-        ui.columns(3, |columns| {
-            columns[0].with_layout(Layout::left_to_right(Align::Center), |ui| {
-                if ui.button("disconnect").clicked() {
-                    self.device_run.stop();
-                }
-                ui.toggle_value(&mut self.sweep.show, "Sweep")
-                    .on_hover_text("Show the results of the piezo sweep below the waveform");
-                ui.toggle_value(&mut self.persistent_state.show_fft, "FFT");
-                if self.persistent_state.show_fft {
-                    ui.add(
-                        egui::DragValue::new(&mut self.persistent_state.fft_average)
-                            .clamp_range(1..=1000)
-                            .prefix("avg "),
-                    )
-                    .on_hover_text("Number of frames the FFT is averaged over");
-                }
-                if ui.button("save CSV").clicked() {
-                    self.last_export = Some(save_csv(&self.osc_ui_state));
-                }
-                if let Some(last_export) = &self.last_export {
-                    ui.small(last_export);
+    /// The measurements of each displayed channel. A click on one plots it over time.
+    fn bottom_panel_ui(&mut self, ui: &mut Ui) {
+        for (ch, (name, color)) in [("CH1", CH1_COLOR), ("CH2", CH2_COLOR)]
+            .into_iter()
+            .enumerate()
+        {
+            let Some(reading) = self.readings[ch] else {
+                continue;
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(name).color(color).strong());
+                for (index, quantity) in measure::Quantity::ALL.into_iter().enumerate() {
+                    if quantity == measure::Quantity::Phase && ch == 0 {
+                        continue;
+                    }
+                    let text = match quantity.of(&reading, self.phase.filter(|_| ch == 1)) {
+                        Some(value) => format!("{} {}", quantity.name(), quantity.text(value)),
+                        None => format!("{} —", quantity.name()),
+                    };
+                    let selected = self.trend_of == Some((ch, quantity));
+                    let statistics = self.statistics[ch][index];
+                    let response = ui.selectable_label(selected, text).on_hover_text(format!(
+                        "lowest {}\nmean {}\nhighest {}\nover {} frames\n\nClick to plot it over time.",
+                        quantity.text(statistics.min),
+                        quantity.text(statistics.mean()),
+                        quantity.text(statistics.max),
+                        statistics.count
+                    ));
+                    if response.clicked() {
+                        self.trend.clear();
+                        self.trend_of = (!selected).then_some((ch, quantity));
+                        if !selected {
+                            self.persistent_state.view = LowerView::Trend;
+                        }
+                    }
                 }
             });
+        }
+    }
 
-            columns[1].with_layout(Layout::centered_and_justified(Direction::TopDown), |ui| {
+    fn top_panel_ui(&mut self, ui: &mut Ui, command_tx: &OptionalSender<OscilloscopeRunCommand>) {
+        let head = self.osc_ui_state.head;
+        ui.horizontal(|ui| {
+            // first in the bar, and there before a device is connected as well
+            ui.toggle_value(&mut self.show_help, "Help")
+                .on_hover_text("What the controls do, the mouse wheel and the keys");
+            ui.toggle_value(&mut self.show_about, "About")
+                .on_hover_text("Version, origin and licence of this program");
+            if !self.device_run.is_running() {
+                return;
+            }
+            ui.separator();
+
+            if ui.button("disconnect").clicked() {
+                self.device_run.stop();
+            }
+
+            // green while it runs, red when stopped, like the key on an oscilloscope
+            let stopped = head.run_status == RunStatus::Stopped;
+            let (text, fill) = if stopped {
+                ("Stopped", Color32::from_rgb(150, 45, 45))
+            } else {
+                ("Running", Color32::from_rgb(35, 120, 60))
+            };
+            if ui
+                .add(Button::new(RichText::new(text).color(Color32::WHITE)).fill(fill))
+                .on_hover_text("Stop the acquisition to look at a waveform, or start it again")
+                .clicked()
+            {
+                command_tx.send(OscilloscopeRunSetting::SetRunning(stopped));
+            }
+
+            ui.separator();
+            let view = &mut self.persistent_state.view;
+            for (this, text, hint) in [
+                (LowerView::Fft, "FFT", "The spectrum of the waveforms"),
+                (LowerView::Xy, "XY", "CH2 against CH1"),
+                (
+                    LowerView::Trend,
+                    "Trend",
+                    "A measurement over time: switch on Measure and click a value in the bar \
+                     at the bottom",
+                ),
+                (LowerView::Sweep, "Sweep", "The results of the piezo sweep"),
+            ] {
+                if ui
+                    .selectable_label(*view == this, text)
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    *view = if *view == this { LowerView::None } else { this };
+                }
+            }
+            if *view == LowerView::Fft {
+                ui.add(
+                    egui::DragValue::new(&mut self.persistent_state.fft_average)
+                        .clamp_range(1..=1000)
+                        .prefix("avg "),
+                )
+                .on_hover_text("Number of frames the FFT is averaged over");
+                let window = &mut self.persistent_state.fft_window;
+                ComboBox::from_id_source("fft_window")
+                    .width(70.0)
+                    .selected_text(
+                        analysis::Window::ALL
+                            .iter()
+                            .find(|(this, _)| this == window)
+                            .map_or("", |(_, name)| name),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (this, name) in analysis::Window::ALL {
+                            ui.selectable_value(window, this, name);
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Window: Hann for general use, flat top to read levels, none for \
+                         signals that fit the screen in whole periods",
+                    );
+            }
+
+            let measure = &mut self.persistent_state.measurements_enabled;
+            if ui
+                .toggle_value(measure, "Measure")
+                .on_hover_text("Measurements of the waveforms in a bar at the bottom (M)")
+                .changed()
+            {
+                self.statistics = Default::default();
+            }
+
+            ui.separator();
+            if ui.button("save CSV").clicked() {
+                self.last_export = Some(save_csv(&self.osc_ui_state));
+            }
+            if ui
+                .button("save PNG")
+                .on_hover_text("A picture of this window")
+                .clicked()
+            {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Screenshot);
+            }
+            if ui
+                .toggle_value(&mut self.dmm_enabled, "DMM")
+                .on_hover_text(
+                    "Read the multimeter along with each waveform. Switch the oscilloscope to \
+                     its multimeter first; the unit is that of the mode it is in.",
+                )
+                .changed()
+            {
+                command_tx.send(OscilloscopeRunSetting::SetDmmEnabled(self.dmm_enabled));
+                self.dmm = None;
+            }
+            if let Some(value) = self.dmm.filter(|_| self.dmm_enabled) {
+                ui.label(
+                    RichText::new(ScaledNumber(value).to_string())
+                        .strong()
+                        .monospace(),
+                );
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(format!(
+                    "Acq: {}ms",
+                    self.osc_ui_state.acquisition_duration.as_millis()
+                ));
+                ui.label(head.sample.sampling_rate.to_string());
                 ui.label({
                     let rt = RichText::new(head.run_status.to_string());
                     match head.run_status {
@@ -501,19 +769,12 @@ impl OwowonApp {
                         RunStatus::Triggering => rt.color(Color32::GREEN),
                         _ => rt,
                     }
-                })
-            });
-
-            columns[2].columns(2, |columns| {
-                columns[0].with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(self.osc_ui_state.head.sample.sampling_rate.to_string());
                 });
-                columns[1].with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(format!(
-                        "Acq: {}ms",
-                        self.osc_ui_state.acquisition_duration.as_millis()
-                    ));
-                });
+                // in the room that is left; the whole text shows on hover
+                if let Some(last_export) = &self.last_export {
+                    ui.add(egui::Label::new(RichText::new(last_export).small()).truncate(true))
+                        .on_hover_text(last_export);
+                }
             });
         });
     }
@@ -521,7 +782,7 @@ impl OwowonApp {
 
 /// What the mouse wheel (or `PageUp`/`PageDown`) over the waveform adjusts.
 #[derive(Debug, PartialEq)]
-enum WheelKnob {
+pub(crate) enum WheelKnob {
     TimeBase,
     HorizontalPosition,
     /// of CH1, or of CH2 with Alt
@@ -532,7 +793,7 @@ enum WheelKnob {
 
 /// Ctrl selects a channel and Alt alone the trigger; with `shift_selects_position`, Shift switches
 /// from the scale knob of a section to its position knob.
-fn wheel_knob(modifiers: Modifiers, shift_selects_position: bool) -> WheelKnob {
+pub(crate) fn wheel_knob(modifiers: Modifiers, shift_selects_position: bool) -> WheelKnob {
     let position = shift_selects_position && modifiers.shift;
     match (modifiers.command, modifiers.alt, position) {
         (true, _, false) => WheelKnob::VerticalScale,
@@ -543,20 +804,24 @@ fn wheel_knob(modifiers: Modifiers, shift_selects_position: bool) -> WheelKnob {
     }
 }
 
-fn bottom_panel_ui(ui: &mut Ui, head: &DataHeader, measurements: &[Measurements; 2]) {
-    if head.channel_enabled(Channel::Ch1) {
-        ui.columns(Measurements::MEASUREMENT_COUNT, |cols| {
-            for (index, measurement) in measurements[0].for_display().into_iter().enumerate() {
-                cols[index].add(Label::new(measurement).wrap(false));
-            }
-        });
-    }
-    if head.channel_enabled(Channel::Ch2) {
-        ui.columns(Measurements::MEASUREMENT_COUNT, |cols| {
-            for (index, measurement) in measurements[1].for_display().into_iter().enumerate() {
-                cols[index].add(Label::new(measurement).wrap(false));
-            }
-        });
+/// Returns a message for the user.
+fn save_png(image: &egui::ColorImage) -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let path = std::env::current_dir()
+        .unwrap_or_default()
+        .join(format!("owolol-{secs}.png"));
+    let [width, height] = image.size.map(|size| size as u32);
+    match image::save_buffer(
+        &path,
+        image.as_raw(),
+        width,
+        height,
+        image::ColorType::Rgba8,
+    ) {
+        Ok(()) => format!("saved {}", path.display()),
+        Err(e) => format!("could not save {}: {e}", path.display()),
     }
 }
 
@@ -568,7 +833,7 @@ fn save_csv(state: &OscilloscopeUiState) -> String {
         .map_or(0, |d| d.as_secs());
     let path = std::env::current_dir()
         .unwrap_or_default()
-        .join(format!("owowon-{secs}.csv"));
+        .join(format!("owolol-{secs}.csv"));
 
     // each channel with the settings its samples were taken with
     let mut captured = state.captured_head[0];
@@ -588,7 +853,7 @@ fn update_osc_ui_state(
     state: &mut OscilloscopeUiState,
     data: owowon::OscilloscopeData,
     target: DataHeader,
-    fft_average: u32,
+    (fft_average, fft_window): (u32, analysis::Window),
 ) {
     let header = data.signal_data.header;
     state.head = target;
@@ -632,10 +897,10 @@ fn update_osc_ui_state(
             &analysis::volts(samples, &captured.channels[ch]),
             analysis::seconds_per_sample(captured),
             fft_average,
+            fft_window,
         );
     }
 
-    state.measurements = data.measurements;
     state.acquisition_duration = data.acquisition_duration
 }
 

@@ -23,12 +23,31 @@ const THIN_LINE: f64 = 3.0;
 ///   edge as a stroke. The one nearer to where the line comes from goes first; always maximum
 ///   first, the line would go up, down and up again at a rising edge.
 pub fn screen_points(data: &[u8]) -> Vec<[f64; 2]> {
+    screen_points_of(&screen_values(data))
+}
+
+/// What the oscilloscope sent, as numbers in screen units.
+pub fn screen_values(data: &[u8]) -> Vec<f64> {
+    data.iter().map(|&v| v as i8 as f64).collect()
+}
+
+/// One value per screen column from [`screen_values`]: the middle of its maximum and minimum.
+pub fn column_middles(values: &[f64]) -> Vec<f64> {
+    let per_column = if values.len() != SAMPLES { 2 } else { 1 };
+    values
+        .chunks(per_column)
+        .map(|column| column.iter().sum::<f64>() / column.len() as f64)
+        .collect()
+}
+
+/// [`screen_points`] for values that are not whole numbers, like an average over frames.
+pub fn screen_points_of(data: &[f64]) -> Vec<[f64; 2]> {
     let per_column = if data.len() != SAMPLES { 2 } else { 1 };
     let mut points = Vec::with_capacity(data.len());
     let mut previous: Option<f64> = None;
     for (column, values) in data.chunks(per_column).enumerate() {
         let x = column as f64 - WEIRD_OFFSET;
-        let mut ys: Vec<f64> = values.iter().map(|&v| v as i8 as f64).collect();
+        let mut ys: Vec<f64> = values.to_vec();
         if let &[first, second] = ys.as_slice() {
             if (first - second).abs() <= THIN_LINE {
                 ys = vec![(first + second) / 2.0];
@@ -149,27 +168,58 @@ pub fn likely_settings<'a>(
     best.1
 }
 
-/// Hann-windowed power spectrum (V² RMS per bin), without the DC bin.
-fn power_spectrum(volts: &[f64]) -> Vec<f64> {
+/// What the samples are multiplied with before the FFT, so that the ends of the screen do not
+/// count as a jump in the signal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub enum Window {
+    /// the usual compromise
+    #[default]
+    Hann,
+    /// widest peaks, but their height is right whatever the frequency: for reading levels
+    FlatTop,
+    /// no window: the narrowest peaks, for signals that fit the screen in whole periods
+    Rectangular,
+}
+
+impl Window {
+    pub const ALL: [(Window, &'static str); 3] = [
+        (Window::Hann, "Hann"),
+        (Window::FlatTop, "Flat top"),
+        (Window::Rectangular, "None"),
+    ];
+
+    fn at(self, phase: f64) -> f64 {
+        match self {
+            Window::Hann => 0.5 - 0.5 * phase.cos(),
+            Window::FlatTop => {
+                0.21557895 - 0.41663158 * phase.cos() + 0.277263158 * (2.0 * phase).cos()
+                    - 0.083578947 * (3.0 * phase).cos()
+                    + 0.006947368 * (4.0 * phase).cos()
+            }
+            Window::Rectangular => 1.0,
+        }
+    }
+}
+
+/// Windowed power spectrum (V² RMS per bin), without the DC bin.
+fn power_spectrum(volts: &[f64], window: Window) -> Vec<f64> {
     let n = volts.len();
     if n < 2 {
         return Vec::new();
     }
 
+    let weights: Vec<f64> = (0..n)
+        .map(|i| window.at(2.0 * PI * i as f64 / n as f64))
+        .collect();
     let mut buf: Vec<Complex<f64>> = volts
         .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            Complex::new(
-                v * (0.5 - 0.5 * (2.0 * PI * i as f64 / n as f64).cos()),
-                0.0,
-            )
-        })
+        .zip(&weights)
+        .map(|(v, weight)| Complex::new(v * weight, 0.0))
         .collect();
     FftPlanner::new().plan_fft_forward(n).process(&mut buf);
 
-    // the Hann window sums to n/2; x2 for the mirrored half; /sqrt(2) for peak -> RMS
-    let to_rms = 2.0 / (n as f64 / 2.0) / 2f64.sqrt();
+    // divided by the sum of the window; x2 for the mirrored half; /sqrt(2) for peak -> RMS
+    let to_rms = 2.0 / weights.iter().sum::<f64>() / 2f64.sqrt();
     buf[1..n / 2]
         .iter()
         .map(|c| (c.norm() * to_rms).powi(2))
@@ -182,18 +232,29 @@ pub struct Spectrum {
     power: Vec<f64>,
     seconds_per_sample: f64,
     frames: u32,
+    window: Window,
 }
 
 impl Spectrum {
     /// Mean of the first `average` frames, exponential moving average after that.
-    pub fn add_frame(&mut self, volts: &[f64], seconds_per_sample: f64, average: u32) {
-        let new = power_spectrum(volts);
+    pub fn add_frame(
+        &mut self,
+        volts: &[f64],
+        seconds_per_sample: f64,
+        average: u32,
+        window: Window,
+    ) {
+        let new = power_spectrum(volts, window);
         // a different time base means different frequencies: start over
-        if new.len() != self.power.len() || seconds_per_sample != self.seconds_per_sample {
+        if new.len() != self.power.len()
+            || seconds_per_sample != self.seconds_per_sample
+            || window != self.window
+        {
             *self = Self {
                 power: vec![0.0; new.len()],
                 seconds_per_sample,
                 frames: 0,
+                window,
             };
         }
 
@@ -201,6 +262,44 @@ impl Spectrum {
         for (avg, new) in self.power.iter_mut().zip(new) {
             *avg += (new - *avg) / self.frames as f64;
         }
+    }
+
+    /// The `count` highest peaks, highest first, as [`Spectrum::points`].
+    pub fn peaks(&self, count: usize) -> Vec<[f64; 2]> {
+        let points = self.points();
+        let mut tops: Vec<[f64; 2]> = (1..points.len().saturating_sub(1))
+            .filter(|&i| points[i][1] > points[i - 1][1] && points[i][1] >= points[i + 1][1])
+            .map(|i| points[i])
+            .collect();
+        tops.sort_by(|a, b| b[1].total_cmp(&a[1]));
+        tops.truncate(count);
+        tops
+    }
+
+    /// Frequency of the strongest component and the total harmonic distortion relative to it
+    /// (1.0 = 100 %), from the harmonics that fit in the spectrum. `None` without any.
+    pub fn distortion(&self) -> Option<(f64, f64)> {
+        let fundamental =
+            (0..self.power.len()).max_by(|&a, &b| self.power[a].total_cmp(&self.power[b]))?;
+        // bin k of the FFT is index k - 1 here; a harmonic may land a bin to either side
+        let k = fundamental + 1;
+        let harmonics: Vec<f64> = (2..)
+            .map(|harmonic| harmonic * k - 1)
+            .take_while(|&index| index + 1 < self.power.len())
+            .map(|index| {
+                self.power[index - 1..=index + 1]
+                    .iter()
+                    .fold(0.0, |a: f64, &b| a.max(b))
+            })
+            .collect();
+        if harmonics.is_empty() || self.power[fundamental] <= 0.0 {
+            return None;
+        }
+        let frequency = self.points()[fundamental][0];
+        Some((
+            frequency,
+            (harmonics.iter().sum::<f64>() / self.power[fundamental]).sqrt(),
+        ))
     }
 
     /// `[frequency in Hz, level in dBV (RMS)]`
@@ -432,25 +531,55 @@ mod tests {
     fn spectrum_peaks_at_the_sine_frequency_with_its_rms_level() {
         // 1 V peak at 1 ms per sample -> 100 Hz, 0.707 V RMS = -3.01 dBV
         let mut spectrum = Spectrum::default();
-        spectrum.add_frame(&sine(1.0), 1e-3, 1);
+        spectrum.add_frame(&sine(1.0), 1e-3, 1, Window::Hann);
         let peak = peak(&spectrum);
         assert!((peak[0] - 100.0).abs() < 1e-6, "{peak:?}");
         assert!((peak[1] + 3.01).abs() < 0.01, "{peak:?}");
     }
 
     #[test]
+    fn windows_agree_on_the_level_and_distortion_is_found() {
+        for (window, _) in Window::ALL {
+            let mut spectrum = Spectrum::default();
+            spectrum.add_frame(&sine(1.0), 1e-3, 1, window);
+            let peak = peak(&spectrum);
+            assert!((peak[0] - 100.0).abs() < 1e-6, "{window:?}: {peak:?}");
+            assert!((peak[1] + 3.01).abs() < 0.01, "{window:?}: {peak:?}");
+        }
+
+        // a sine with 10 % of third harmonic
+        let distorted: Vec<f64> = sine(1.0)
+            .iter()
+            .zip(0..)
+            .map(|(v, i)| v + 0.1 * (2.0 * PI * 0.3 * i as f64).sin())
+            .collect();
+        let mut spectrum = Spectrum::default();
+        spectrum.add_frame(&distorted, 1e-3, 1, Window::Hann);
+        let (frequency, distortion) = spectrum.distortion().unwrap();
+        assert!((frequency - 100.0).abs() < 1e-6);
+        assert!((distortion - 0.1).abs() < 0.005, "{distortion}");
+        let peaks = spectrum.peaks(2);
+        assert!((peaks[0][0] - 100.0).abs() < 1e-6 && (peaks[1][0] - 300.0).abs() < 1e-6);
+        assert_eq!(Spectrum::default().distortion(), None);
+
+        // averaged values draw like whole ones, and columns of two values have a middle
+        assert_eq!(screen_points_of(&[1.5; SAMPLES])[0][1], 1.5);
+        assert_eq!(column_middles(&[4.0, 2.0, 1.0, 1.0]), [3.0, 1.0]);
+    }
+
+    #[test]
     fn spectrum_averages_power_and_restarts_on_a_new_time_base() {
         let mut spectrum = Spectrum::default();
         // powers 0.5 V² and 0 V² average to 0.25 V² = -6.02 dBV
-        spectrum.add_frame(&sine(1.0), 1e-3, 2);
-        spectrum.add_frame(&[0.0; 300], 1e-3, 2);
+        spectrum.add_frame(&sine(1.0), 1e-3, 2, Window::Hann);
+        spectrum.add_frame(&[0.0; 300], 1e-3, 2, Window::Hann);
         assert!((peak(&spectrum)[1] + 6.02).abs() < 0.01);
 
         // without averaging, only the last frame counts
-        spectrum.add_frame(&sine(1.0), 1e-3, 1);
+        spectrum.add_frame(&sine(1.0), 1e-3, 1, Window::Hann);
         assert!((peak(&spectrum)[1] + 3.01).abs() < 0.01);
 
-        spectrum.add_frame(&sine(1.0), 1e-6, 100);
+        spectrum.add_frame(&sine(1.0), 1e-6, 100, Window::Hann);
         let peak = peak(&spectrum);
         assert!((peak[0] - 100e3).abs() < 1e-3, "{peak:?}");
         assert!((peak[1] + 3.01).abs() < 0.01, "{peak:?}");
