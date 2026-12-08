@@ -25,7 +25,7 @@ const KEYS: [(&str, &str); 5] = [
 ];
 
 /// Title and text of the other sections.
-const SECTIONS: [(&str, &str); 7] = [
+const SECTIONS: [(&str, &str); 8] = [
     (
         "Knobs",
         "Turn a knob by scrolling the mouse wheel over it, or by dragging it up or down. \
@@ -44,7 +44,7 @@ const SECTIONS: [(&str, &str); 7] = [
     (
         "Top bar",
         "Running / Stopped: stops the acquisition to look at a waveform, and starts it again.\n\
-         FFT, XY, Trend, Sweep: what the lower half of the window shows. Click the active one \
+         FFT, XY, Trend, Sweep, Decode: what the lower half of the window shows. Click the active one \
          again to close it.\n\
          Measure: the bar with measurements at the bottom.\n\
          save CSV: the waveforms as a table. save PNG: a picture of the window. Both go to the \
@@ -68,6 +68,19 @@ const SECTIONS: [(&str, &str); 7] = [
          Math: a third trace made from the channels, with its own scale.\n\
          Reference: Store keeps the waveforms as they are now, dashed, to compare with.\n\
          Mask: counts the frames that stay near the reference and the ones that do not.",
+    ),
+    (
+        "Decode: serial protocols",
+        "Capture reads the whole memory of the oscilloscope instead of one screen: about 8000 \
+         samples per channel, 16 divisions of the time base. The oscilloscope stops for some \
+         seconds meanwhile. Set the time base so that a bit is at least a fiftieth of a \
+         division, and trigger on the start of the message.\n\
+         Then pick the protocol and the channel: UART (serial ports, RS-485, Modbus, MIDI, \
+         DMX, GPS), I2C, SPI (clock and one data line), CAN, 1-Wire, PS/2, infrared remote \
+         controls (NEC), WS2812 LED strips, DHT11/22 sensors. The bit rate is measured unless \
+         you type one. What was decoded is above the plot as text that can be copied, and in \
+         the plot as boxes; red ones failed a check (framing, parity, checksum).\n\
+         In the plot: drag to move, Ctrl + wheel to zoom, double click for all of it.",
     ),
     (
         "Piezo: frequency sweep",

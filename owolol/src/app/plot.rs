@@ -26,6 +26,11 @@ pub(crate) fn ui(app: &mut OwowonApp, ui: &mut Ui) -> bool {
         LowerView::Xy => xy_ui(app, ui),
         LowerView::Trend => trend_ui(app, ui),
         LowerView::Sweep => app.sweep.plot(ui),
+        LowerView::Decode => {
+            if let Some(saved) = app.decode.ui(ui) {
+                app.last_export = Some(saved);
+            }
+        }
     }
     hovered
 }

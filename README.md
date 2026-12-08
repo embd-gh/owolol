@@ -32,6 +32,9 @@ library underneath keeps the name `owowon`.
   distortion of the strongest component. Computed from the 300 on-screen samples, so it only has
   149 frequency bins up to half the on-screen sample rate (12.5 / time base).
 - XY view ("XY"): CH2 against CH1
+- The whole memory of the oscilloscope (about 8000 samples per channel) instead of one screen,
+  and serial protocols decoded from it: UART, I2C, SPI, CAN, 1-Wire, PS/2, infrared (NEC),
+  WS2812 LEDs, DHT11/22 (see [Serial protocols](#serial-protocols))
 - Display tools (see [Tools](#tools)): cursors, averaging, persistence, a math trace, reference
   waveforms, a mask test, saved set-ups
 - The multimeter reading ("DMM"), see [limitations](#limitations)
@@ -42,8 +45,9 @@ library underneath keeps the name `owowon`.
   [Piezo sweep](#piezo-sweep) and [Piezo pulse test](#piezo-pulse-test))
 - A command line tool for scripts (see [Command line](#command-line))
 
-The 300 screen columns are all the oscilloscope sends: there is no deep-memory download, so no
-zooming into a capture and no decoding of serial protocols.
+The oscilloscope sends 300 screen columns at a time and has no download of its memory. The
+program gets at the memory all the same, by stopping the oscilloscope and reading the stored
+capture screen by screen (see [Serial protocols](#serial-protocols)).
 
 ![The FFT view below the waveform, showing the harmonics of a square wave](docs/fft.png)
 
@@ -89,6 +93,47 @@ the piezo tests.
   that do not (failed), optionally stopping the acquisition at the first failure. The scales have
   to stay as they were when the reference was stored.
 - **Set-ups**: scales, positions and trigger settings under a name, kept between sessions.
+
+## Serial protocols
+
+"Decode" in the top bar. "Capture" stops the oscilloscope, zooms in on what it has stored until
+a screen column is two samples, reads that screen by screen and puts the pieces together: about
+8000 samples per channel (16 divisions of the time base you captured at), instead of 300
+columns. It takes some six seconds; then the settings are put back and the oscilloscope runs
+again. Where two screens overlap they have to agree, otherwise the capture is refused.
+
+![A serial message read from the memory of the oscilloscope, with the bytes over the waveform](docs/decode.png)
+
+Set the time base so that one bit is at least a fiftieth of a division (5 samples), and trigger
+on the start of the message. One capture then holds roughly 100 bytes of UART or 40 of I2C.
+
+| Protocol | Channels | Notes |
+|---|---|---|
+| UART | one | RS-232, TTL, RS-485, and what runs on them: Modbus, MIDI, DMX, NMEA. Bit rate measured or typed; parity; inverted |
+| I2C | SDA and SCL | start, address with direction, bytes with NAK, stop |
+| SPI | clock and one data line | no chip select: a pause in the clock separates transfers; either edge, either bit order |
+| CAN | one | classic frames, standard and extended, CRC checked; on CAN-H or on the receive pin of a transceiver. No CAN FD |
+| 1-Wire | one | standard speed: reset, presence, bytes |
+| PS/2 | data and clock | parity checked |
+| Infrared | one | NEC code on the output of a receiver, with repeats |
+| WS2812 | one | colours per LED |
+| DHT11/22 | one | humidity and temperature, checksum checked |
+
+What was decoded is shown as text (to select and copy) and as boxes over the waveforms; red
+boxes failed a check. In the plot, drag to move and `Ctrl` + wheel to zoom. "Save CSV" writes
+the samples and the decoded items to the working directory.
+
+The same samples from the command line: `owolol-cli capture > capture.csv`.
+
+Things to know:
+
+- It is one capture, read afterwards: not a live view, and no long recordings.
+- Two channels: full SPI (with chip select and both data lines), JTAG and I2S do not fit.
+- Read on a HDS272S with V11.1.2, at 8K and 4K memory depth. A square wave of 4.8 kHz from the
+  generator came out with every one of its 768 edges within a sample of where it belongs. The
+  decoders are tested on generated signals; UART also on that square wave (which is a row of
+  `U`s at 9600 baud). The others have not seen a real bus yet.
+- Without a device, "Demo" has a serial message on CH1 and the answer on CH2.
 
 ## Piezo sweep
 
@@ -173,7 +218,8 @@ This has been tested on simulated waveforms only, not yet on a real piezo.
 ```sh
 cargo run -p owolol-cli -- '*IDN?'                  # send SCPI commands, print replies
 cargo run -p owolol-cli -- ':HORIzontal:SCALe 1ms' ':CH1:SCALe?'
-cargo run -p owolol-cli -- csv > capture.csv        # on-screen waveform as CSV
+cargo run -p owolol-cli -- csv > screen.csv         # on-screen waveform as CSV
+cargo run -p owolol-cli -- capture > capture.csv    # the whole memory, about 8000 samples
 cargo run -p owolol-cli                             # interactive, replies as hex dumps
 ```
 

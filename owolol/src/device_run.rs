@@ -1,6 +1,7 @@
 use arrayvec::ArrayVec;
 use egui::Context;
 use owowon::{
+    capture::Capture,
     consts::{GRID_DIV_SIZE, SAMPLES},
     data::{
         head::{ChannelDisplay, DataHeader, RunStatus},
@@ -161,6 +162,14 @@ impl DeviceRun {
                                 }
                                 OscilloscopeRunSetting::SetDmmEnabled(enabled) => {
                                     dmm_enabled = enabled
+                                }
+                                OscilloscopeRunSetting::Capture => {
+                                    // as the oscilloscope does it: a tenth of the time base,
+                                    // two samples per column
+                                    let dt = head.time_base.scale.0 / 500.0;
+                                    let capture =
+                                        OscilloscopeMessage::Capture(Ok(demo_capture(dt)));
+                                    let _ = message_tx.blocking_send(capture);
                                 }
                                 OscilloscopeRunSetting::StartSweep(config) => {
                                     let mut piezo = SimulatedPiezo::new(config.reference);
@@ -355,6 +364,31 @@ pub fn hold_sent_settings(
     sent.retain(|(at, _)| now.duration_since(*at) < HOLD_SENT_SETTINGS);
     for (_, cmd) in sent.iter() {
         cmd.apply_to(head);
+    }
+}
+
+/// What a capture of the memory could hold: a serial message on CH1 and the answer on CH2, at
+/// ten samples per bit.
+pub fn demo_capture(seconds_per_sample: f64) -> Capture {
+    let line = |text: &[u8], after: usize| {
+        let mut volts = vec![3.3; after];
+        for &byte in text {
+            // start bit, eight bits from the lowest, stop bit
+            let bits = [false]
+                .into_iter()
+                .chain((0..8).map(|k| byte >> k & 1 == 1))
+                .chain([true]);
+            for bit in bits {
+                volts.extend([if bit { 3.3 } else { 0.0 }; 10]);
+            }
+        }
+        volts.resize(8000, 3.3);
+        volts
+    };
+    Capture {
+        seconds_per_sample,
+        start: -4000.0 * seconds_per_sample,
+        channels: [line(b"Hello from owolol!\r\n", 3000), line(b"OK\r\n", 6000)],
     }
 }
 

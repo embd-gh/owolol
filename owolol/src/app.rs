@@ -31,6 +31,7 @@ use std::{
 
 mod analysis;
 mod cmds;
+mod decode_ui;
 mod help;
 mod measure;
 mod plot;
@@ -137,6 +138,8 @@ pub enum LowerView {
     /// a measurement over time
     Trend,
     Sweep,
+    /// the memory of the oscilloscope and a serial protocol decoded from it
+    Decode,
 }
 
 #[derive(Default, serde::Deserialize, serde::Serialize)]
@@ -190,6 +193,7 @@ pub struct OwowonApp {
     /// the multimeter reading, while that is switched on
     dmm: Option<f64>,
     dmm_enabled: bool,
+    decode: decode_ui::DecodeUi,
     show_help: bool,
     show_about: bool,
 
@@ -280,6 +284,10 @@ impl eframe::App for OwowonApp {
         // starting a sweep brings its plots up
         if std::mem::take(&mut self.sweep.show) {
             self.persistent_state.view = LowerView::Sweep;
+        }
+
+        if std::mem::take(&mut self.decode.request) {
+            command_tx.send(OscilloscopeRunSetting::Capture);
         }
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| self.top_panel_ui(ui, &command_tx));
@@ -539,6 +547,7 @@ impl OwowonApp {
                             }
                         }
                         OscilloscopeMessage::Dmm(value) => self.dmm = Some(value),
+                        OscilloscopeMessage::Capture(result) => self.decode.on_capture(result),
                     }
                 }
             }
@@ -680,6 +689,11 @@ impl OwowonApp {
                      at the bottom",
                 ),
                 (LowerView::Sweep, "Sweep", "The results of the piezo sweep"),
+                (
+                    LowerView::Decode,
+                    "Decode",
+                    "The whole memory of the oscilloscope, and serial protocols decoded from it",
+                ),
             ] {
                 if ui
                     .selectable_label(*view == this, text)

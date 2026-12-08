@@ -1,8 +1,10 @@
 use crate::{
+    capture::{positions, Assembly, Capture, SAMPLES_PER_COLUMN},
+    consts::{GRID_DIV_SIZE, SAMPLES},
     data::{
         awg::{AwgChannelDisplay, AwgConfig, AwgMode},
-        head::{Channel, ChannelDisplay, DataHeader},
-        units::{Frequency, Voltage},
+        head::{Channel, ChannelDisplay, DataHeader, MemoryDepth, RunStatus},
+        units::{Frequency, Time, Voltage},
     },
     sweep::{GeneratorSetting, Sweep, SweepDevice, SweepEvent},
     InitialDeviceRunConfig, Measurements, OscilloscopeCommand, OscilloscopeData,
@@ -519,6 +521,17 @@ pub async fn run_device_loop(
                         io.send(command).await?;
                     }
                     OscilloscopeRunSetting::SetDmmEnabled(enabled) => dmm_enabled = enabled,
+                    OscilloscopeRunSetting::Capture => {
+                        let result = match sweep {
+                            Some(_) => Err("A sweep is running".to_owned()),
+                            None => capture(&mut io).await?,
+                        };
+                        notify_updated();
+                        let message = OscilloscopeMessage::Capture(result);
+                        if message_tx.send(message).await.is_err() {
+                            break 'main;
+                        }
+                    }
                     OscilloscopeRunSetting::StartSweep(config) => {
                         if let Some(running) = sweep.take() {
                             running.finish(&mut io).await?;
@@ -900,6 +913,106 @@ async fn set_awg_config(io: &mut Io, config: AwgConfig) -> Result<(), SetAwgConf
         .await?;
 
     Ok(())
+}
+
+/// Reads the memory of the oscilloscope: stops it, reads the stored capture screen by screen at
+/// two samples per column, and puts the settings back. Takes several seconds. The inner error
+/// is one the user can do something about.
+pub async fn capture(io: &mut Io) -> Result<Result<Capture, String>, RunError> {
+    let before = get_signal(io, false, false).await?.header;
+    io.breather().await;
+    io.send(b":RUNning STOP").await?;
+    let result = read_stopped(io).await;
+
+    // back to how it was, whatever happened
+    io.breather().await;
+    send_command(
+        OscilloscopeCommand::SetTimeScale(before.time_base.scale),
+        io,
+    )
+    .await?;
+    io.breather().await;
+    let position = before.time_base.h_offset_grid_divs();
+    send_command(OscilloscopeCommand::SetHorizontalOffset(position), io).await?;
+    if before.run_status != RunStatus::Stopped {
+        io.breather().await;
+        io.send(b":RUNning RUN").await?;
+    }
+    io.breather().await;
+    result
+}
+
+async fn read_stopped(io: &mut Io) -> Result<Result<Capture, String>, RunError> {
+    // Stopping takes the firmware a moment, and now and then it does not happen at all (seen
+    // right after a change of memory depth). Read while running, every screen would be of
+    // another moment.
+    let mut head = DataHeader::default();
+    for _ in 0..10 {
+        io.breather().await;
+        head = get_signal(io, false, false).await?.header;
+        if head.run_status == RunStatus::Stopped {
+            break;
+        }
+    }
+    if head.run_status != RunStatus::Stopped {
+        return Ok(Err("The oscilloscope did not stop".to_owned()));
+    }
+
+    // measured on a HDS272S: this zoom shows two samples per column, and the position then
+    // reaches eight of the original divisions to each side, which is the whole memory
+    let zoom = match head.sample.depmem {
+        MemoryDepth::FourK => 5.0,
+        _ => 10.0,
+    };
+    let time_base = head.time_base.scale.0 / zoom;
+    io.breather().await;
+    send_command(OscilloscopeCommand::SetTimeScale(Time(time_base)), io).await?;
+    io.breather().await;
+    let zoomed = get_signal(io, false, false).await?.header;
+    let per_column = zoomed.sample.sampling_rate.0 * zoomed.time_base.scale.0 / GRID_DIV_SIZE;
+    if (zoomed.time_base.scale.0 / time_base - 1.0).abs() > 0.01
+        || (per_column - SAMPLES_PER_COLUMN as f64).abs() > 0.1
+    {
+        // shortcut: only the time bases where a tenth (4K: a fifth) exists and the sample rate
+        // follows the time base; read at another zoom when a faster one is needed
+        return Ok(Err(format!(
+            "The memory cannot be read at {} per division; try a slower time base",
+            head.time_base.scale
+        )));
+    }
+
+    let limit = 8.0 * zoom;
+    let columns = (2.0 * limit * GRID_DIV_SIZE) as usize;
+    // the column in the middle of a screen is the 150th of its 300
+    let mut assembly = Assembly::new(1 - columns as i64 / 2, columns);
+    let enabled = [0, 1].map(|ch| head.channels[ch].display == ChannelDisplay::On);
+    for position in positions(limit) {
+        io.breather().await;
+        send_command(OscilloscopeCommand::SetHorizontalOffset(position), io).await?;
+        // the picture follows a little after the position
+        io.breather().await;
+        io.breather().await;
+        let screen = get_signal(io, enabled[0], enabled[1]).await?;
+        let h_offset = screen.header.time_base.h_offset;
+        if (h_offset as f64 - position * GRID_DIV_SIZE).abs() > 2.0 {
+            return Ok(Err(
+                "The oscilloscope did not follow the position".to_owned()
+            ));
+        }
+        for (ch, data) in [&screen.ch0_data, &screen.ch1_data].into_iter().enumerate() {
+            match data {
+                Some(data) if data.len() == 2 * SAMPLES => assembly.add(ch, h_offset, data),
+                // shortcut: the older firmware sends one value per column, not handled
+                Some(_) => return Ok(Err("This firmware sends too little data".to_owned())),
+                None => {}
+            }
+        }
+    }
+    // where two screens show the same columns they have to agree
+    if assembly.differing * 10 > assembly.overlapping {
+        return Ok(Err("The picture changed while it was read".to_owned()));
+    }
+    Ok(Ok(assembly.finish(&zoomed)))
 }
 
 /// Reads the on-screen samples of the given channels, and the current settings.

@@ -10,8 +10,10 @@ use data::{
 };
 use std::time::Duration;
 
+pub mod capture;
 pub mod consts;
 pub mod data;
+pub mod decode;
 pub mod device;
 pub mod export;
 pub mod scaled_number;
@@ -99,6 +101,8 @@ pub enum OscilloscopeRunSetting {
     SetRunning(bool),
     /// Read the multimeter value along with every waveform.
     SetDmmEnabled(bool),
+    /// Read the whole memory of the oscilloscope, see [`capture`].
+    Capture,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -109,6 +113,8 @@ pub enum OscilloscopeMessage {
     Sweep(sweep::SweepEvent),
     /// the multimeter reading, in the unit of the mode the multimeter is in
     Dmm(f64),
+    /// the memory of the oscilloscope, or why it could not be read
+    Capture(Result<capture::Capture, String>),
 }
 
 #[derive(Debug, Default)]

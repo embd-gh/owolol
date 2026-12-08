@@ -12,6 +12,8 @@ Usage:
   owolol-cli              read SCPI commands from standard input, one per line
   owolol-cli COMMAND...   send SCPI commands, print the replies of queries (ending in ?)
   owolol-cli csv          print the on-screen waveform as CSV (time_s, ch1_v, ch2_v)
+  owolol-cli capture      the same for the whole memory of the oscilloscope (about 8000
+                          samples per channel; stops it for some seconds to read them)
   owolol-cli sweep START STOP POINTS [OPTION...]
                                  drive a piezo with the generator at POINTS frequencies from START
                                  to STOP and print gain and phase of the response as CSV
@@ -93,6 +95,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 signal.ch1_data.as_deref().unwrap_or(&[]),
             )
         );
+    } else if args == ["capture"] {
+        match owowon::device::capture(&mut io).await? {
+            Ok(capture) => print!("{}", capture.csv()),
+            Err(reason) => return Err(reason.into()),
+        }
     } else if args.is_empty() {
         interactive(&mut io).await?;
     } else {
