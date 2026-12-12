@@ -135,6 +135,34 @@ Things to know:
   `U`s at 9600 baud). The others have not seen a real bus yet.
 - Without a device, "Demo" has a serial message on CH1 and the answer on CH2.
 
+## ScopeFun
+
+A [ScopeFun](https://www.scopefun.com), the open source USB oscilloscope, shows in the list of
+devices next to an Owon and is used the same way: waveform, FFT, the generator panel, sweeps and
+their scripts. The program keeps the settings of an Owon and turns them into what the ScopeFun
+takes, and brings its samples (10 bit, up to 250 MS/s) down to the 300 screen columns the
+program works with.
+
+- Its FPGA is loaded every time the device is opened, which takes a few seconds and restarts
+  the device first. The program does that; it needs the bitstream
+  `fpga2.bin` of the [ScopeFun software](https://gitlab.com/scopefun/scopefun-software)
+  (`bin/data/firmware/`) in the working directory, or its path in `SCOPEFUN_FPGA`.
+- `owolol-cli scopefun` is a first check: it puts 1 kHz on the generator and says what the two
+  channels see.
+- Vertical scales from 10 mV to 2 V per division (times the probe). The position only moves the
+  picture: the range stays around 0 V.
+- Tried on one ScopeFun, on a USB 2 port, where it works. On a USB 3 hub it left the bus when
+  its FPGA started.
+- Amplitudes are within 1.5% up to 1 kHz on that one. From 200 mV per division up it reads 16%
+  too much around 100 kHz, which is not corrected.
+- `cargo test scopefun -- --ignored` runs the device loop on a connected ScopeFun (generator on
+  CH1).
+- Not there yet: the calibration stored in the device (gains are nominal),
+  the digital channels, the second generator output, 500 MS/s on one channel, and loading the
+  firmware of the USB controller of a board whose EEPROM is empty.
+- `src/scopefun.rs` was written from the ScopeFun software, which is under the GPL version 3,
+  and carries that licence.
+
 ## Piezo sweep
 
 For testing piezo (PZT) elements and how they are mounted: the built-in generator drives the piezo
@@ -180,6 +208,19 @@ before and after gluing it on, or a good mounting next to a suspect one. Bonding
 cracked piezo shows a different pattern, and clamping lowers the coupling factor. "Save CSV"
 writes the points to the working directory. Points where a signal stayed cut off or too small
 are shown in red and left out of the figures.
+
+**Scripts.** "Run script" runs the sweeps listed in a text file one after the other (by default
+`local.sweeps` in the working directory; `*.sweeps` is ignored by git). A line
+`NAME: START STOP POINTS [OPTION...]` is a sweep, with the options of the command line
+(`resistor=` makes it an impedance sweep); it is saved as `owolol-sweep-NAME-<time>.csv` and kept
+in the plot under its name. A line `> text` stops and shows the text until you click "Continue".
+`#` starts a note.
+
+```
+> Connect the first piezo
+first-wide: 10k 100k 200 log amplitude=2
+first-fine: 39k 41k 201 amplitude=2 resistor=1k   # around its resonance
+```
 
 The same from the command line: `owolol-cli sweep 30k 50k 201 resistor=1k > piezo.csv`
 (see `--help` for the options).

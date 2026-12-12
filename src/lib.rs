@@ -17,6 +17,7 @@ pub mod decode;
 pub mod device;
 pub mod export;
 pub mod scaled_number;
+pub mod scopefun;
 pub mod sweep;
 
 #[derive(Debug, Clone, Copy)]

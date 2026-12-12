@@ -12,6 +12,7 @@ use owowon::{
     },
     device::{run_device_loop, Device, RunError},
     scaled_number::ScaledNumber,
+    scopefun::{self, ScopeFun},
     sweep::{run_now, SimulatedPiezo, Sweep, SweepEvent},
     InitialDeviceRunConfig, OscilloscopeCommand, OscilloscopeData, OscilloscopeMessage,
     OscilloscopeRunCommand, OscilloscopeRunSetting, SignalData,
@@ -113,6 +114,29 @@ impl DeviceRun {
         let _ = command_tx.send(OscilloscopeRunCommand::RunSetting(
             owowon::OscilloscopeRunSetting::ReadAwgConfig,
         ));
+
+        Self {
+            data_thread: Some(data_thread),
+            message_rx,
+            command_tx,
+        }
+    }
+
+    /// A ScopeFun in place of an Owon.
+    pub fn scopefun(scope: ScopeFun, egui_ctx: &Context) -> Self {
+        let (message_tx, message_rx) = mpsc::channel(32);
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+
+        let egui_ctx = egui_ctx.clone();
+        let data_thread = thread::Builder::new()
+            .name("scopefun-io".into())
+            .spawn(move || {
+                let repaint = move || egui_ctx.request_repaint();
+                Ok(scopefun::run_loop(scope, message_tx, command_rx, repaint)?)
+            })
+            .unwrap();
+
+        let _ = command_tx.send(OscilloscopeRunSetting::ReadAwgConfig.into());
 
         Self {
             data_thread: Some(data_thread),

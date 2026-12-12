@@ -5,3 +5,7 @@
 /owolol-*.png
 /owowon-*.csv
 /trace.log
+# the bitstream of a ScopeFun, from its software
+/fpga2.bin
+# sweep scripts of your own
+*.sweeps

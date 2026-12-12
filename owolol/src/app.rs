@@ -306,13 +306,14 @@ impl eframe::App for OwowonApp {
                 // no hotplug watcher: just re-list the devices once a second
                 ctx.request_repaint_after(Duration::from_secs(1));
                 ui.group(|ui| {
-                    let devices = match owowon::device::list_device_ids() {
+                    let mut devices = match owowon::device::list_device_ids() {
                         Ok(devices) => devices,
                         Err(e) => {
                             ui.label(snafu::Report::from_error(e).to_string());
                             return;
                         }
                     };
+                    devices.extend(owowon::scopefun::list_device_ids().unwrap_or_default());
                     if devices.is_empty() {
                         ui.label("No devices found");
                         return;
@@ -485,22 +486,32 @@ impl OwowonApp {
     }
 
     fn try_select_device(&mut self, device_id: &str, ctx: &Context) {
-        match Device::blocking_from_device_id(device_id).map(|d| {
-            DeviceRun::new(
-                d,
-                ctx,
-                // the measurements are worked out here, see `measure`
-                InitialDeviceRunConfig {
-                    measurements_enabled: false,
-                },
-            )
-        }) {
+        let report = |e| snafu::Report::from_error(e).to_string();
+        let run = if owowon::scopefun::is_device_id(device_id) {
+            owowon::scopefun::ScopeFun::open(device_id)
+                .map(|scope| DeviceRun::scopefun(scope, ctx))
+                .map_err(|e| snafu::Report::from_error(e).to_string())
+        } else {
+            Device::blocking_from_device_id(device_id)
+                .map(|d| {
+                    DeviceRun::new(
+                        d,
+                        ctx,
+                        // the measurements are worked out here, see `measure`
+                        InitialDeviceRunConfig {
+                            measurements_enabled: false,
+                        },
+                    )
+                })
+                .map_err(report)
+        };
+        match run {
             Ok(run) => {
                 self.last_device_error = None;
                 self.device_run = DeviceRunState::Running(run)
             }
             Err(e) => {
-                self.last_device_error = Some(snafu::Report::from_error(e).to_string());
+                self.last_device_error = Some(e);
                 self.device_run = DeviceRunState::Stopped;
             }
         }

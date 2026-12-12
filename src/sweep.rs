@@ -18,6 +18,7 @@ use crate::{
         units::{SamplingRate, Time, Voltage},
     },
     export::{raw_samples, seconds_per_sample, WEIRD_OFFSET},
+    scaled_number::ScaledNumber,
     OscilloscopeCommand, SignalData,
 };
 use arrayvec::ArrayVec;
@@ -87,6 +88,113 @@ impl SweepConfig {
             Channel::Ch2 => Channel::Ch1,
         }
     }
+}
+
+/// The settings of `START STOP POINTS [OPTION...]`, as the command line and a script take them
+/// (the options are in the usage of `owolol-cli`), and the series resistor if one was given.
+pub fn parse_settings(args: &[&str]) -> Result<(SweepConfig, Option<f64>), String> {
+    // "30k", "30kHz", "1.5"
+    let number = |text: &str, what: &str| {
+        text.trim_end_matches(|c: char| c.is_alphabetic() && !"pnumkKMG".contains(c))
+            .trim_end_matches("H") // of "Hz", where the z is already gone
+            .parse::<ScaledNumber>()
+            .map(|n| n.0)
+            .map_err(|_| format!("{what} \"{text}\" is not a number"))
+    };
+    let [start, stop, points, options @ ..] = args else {
+        return Err("a sweep needs START STOP POINTS".into());
+    };
+    let mut config = SweepConfig {
+        start: number(start, "START")?,
+        stop: number(stop, "STOP")?,
+        points: points
+            .parse()
+            .map_err(|_| format!("POINTS \"{points}\" is not a whole number"))?,
+        logarithmic: false,
+        amplitude: 1.0,
+        settle: Duration::from_millis(100),
+        reference: Channel::Ch1,
+    };
+    let mut resistor = None;
+    for option in options {
+        match option.split_once('=') {
+            None if *option == "log" => config.logarithmic = true,
+            Some(("amplitude", value)) => config.amplitude = number(value, "amplitude")?,
+            Some(("settle", value)) => {
+                let seconds = number(value, "settle")?;
+                if !(0.0..=60.0).contains(&seconds) {
+                    return Err("settle must be between 0 and 60 seconds".into());
+                }
+                config.settle = Duration::from_secs_f64(seconds);
+            }
+            Some(("reference", "ch1" | "CH1")) => config.reference = Channel::Ch1,
+            Some(("reference", "ch2" | "CH2")) => config.reference = Channel::Ch2,
+            Some(("resistor", value)) => {
+                let ohms = number(value, "resistor")?;
+                if ohms <= 0.0 {
+                    return Err("resistor must be above 0 ohms".into());
+                }
+                resistor = Some(ohms);
+            }
+            _ => return Err(format!("unknown option \"{option}\"")),
+        }
+    }
+    config.frequencies()?;
+    Ok((config, resistor))
+}
+
+/// One step of a sweep script, see [`parse_script`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScriptStep {
+    /// Wait for the user, who is shown this text: what to change before the next sweep.
+    Pause(String),
+    Sweep {
+        /// goes into the name of the file the sweep is saved to
+        name: String,
+        config: SweepConfig,
+        /// the series resistor of an impedance sweep
+        resistor: Option<f64>,
+    },
+}
+
+/// A list of sweeps to run one after the other, written by hand, one step per line:
+/// - `NAME: START STOP POINTS [OPTION...]` is a sweep, see [`parse_settings`]
+/// - `> text` waits for the user and shows the text
+/// - everything from a `#` on is a note
+pub fn parse_script(text: &str) -> Result<Vec<ScriptStep>, String> {
+    let mut steps = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let problem = |what: String| format!("line {}: {what}", index + 1);
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(text) = line.strip_prefix('>') {
+            steps.push(ScriptStep::Pause(text.trim().to_owned()));
+            continue;
+        }
+        let Some((name, settings)) = line.split_once(':') else {
+            return Err(problem(
+                "expected \"NAME: START STOP POINTS\", \"> text\" or \"# note\"".into(),
+            ));
+        };
+        let name = name.trim();
+        // it becomes part of a file name
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        if name.is_empty() || !name.chars().all(plain) {
+            return Err(problem(format!(
+                "the name \"{name}\" may only have letters, digits, - and _"
+            )));
+        }
+        let args: Vec<&str> = settings.split_whitespace().collect();
+        let (config, resistor) = parse_settings(&args).map_err(problem)?;
+        steps.push(ScriptStep::Sweep {
+            name: name.to_owned(),
+            config,
+            resistor,
+        });
+    }
+    Ok(steps)
 }
 
 /// Amplitude (volts, peak) and phase (radians) of a sine.
@@ -1036,6 +1144,35 @@ mod tests {
         }
         .frequencies()
         .is_err());
+    }
+
+    #[test]
+    fn a_script_is_read_line_by_line_and_a_mistake_is_named_with_its_line() {
+        let steps = parse_script(
+            "# a note\n> swap the part\n\nwide: 1k 100k 50 log  # coarse\nfine: 200k 400k 11 resistor=3.3k\n",
+        )
+        .unwrap();
+        let [ScriptStep::Pause(text), ScriptStep::Sweep {
+            name,
+            config,
+            resistor,
+        }, ScriptStep::Sweep {
+            resistor: Some(ohms),
+            ..
+        }] = steps.as_slice()
+        else {
+            panic!("{steps:?}");
+        };
+        assert_eq!((text.as_str(), name.as_str()), ("swap the part", "wide"));
+        assert_eq!((config.start, config.stop, config.points), (1e3, 100e3, 50));
+        assert!(config.logarithmic && resistor.is_none());
+        assert_eq!(*ohms, 3300.0);
+
+        let problem = |text| parse_script(text).unwrap_err();
+        assert!(problem("a: 1k 2k 10\nb: 2k 1k 10").starts_with("line 2: the stop frequency"));
+        assert!(problem("a: 1k 2k 10 fast").contains("unknown option"));
+        assert!(problem("1k 2k 10").contains("NAME:"));
+        assert!(problem("../a: 1k 2k 10").contains("letters, digits"));
     }
 
     #[test]

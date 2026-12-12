@@ -7,10 +7,13 @@ use egui_plot::{Legend, Line, LineStyle, MarkerShape, Plot, PlotPoints, Points};
 use owowon::{
     data::{head::Channel, units::Frequency},
     scaled_number::ScaledNumber,
-    sweep::{self, Peak, Resonances, SweepConfig, SweepEvent, SweepPoint},
+    sweep::{self, Peak, Resonances, ScriptStep, SweepConfig, SweepEvent, SweepPoint},
     OscilloscopeRunCommand, OscilloscopeRunSetting,
 };
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 const CURVE_COLOR: Color32 = Color32::from_rgb(120, 220, 140);
 const KEPT_COLORS: [Color32; 4] = [
@@ -80,6 +83,15 @@ pub struct SweepUi {
     track_start: Option<Instant>,
     /// resistance of the source to match the piezo to, in ohms
     source: String,
+
+    /// path of the script to run, see [`sweep::parse_script`]
+    script_path: String,
+    /// the steps of the script that are still to come
+    script: VecDeque<ScriptStep>,
+    /// the script waits for the user, who is shown this
+    waiting: Option<String>,
+    /// name of the sweep of the script that is running
+    step_name: Option<String>,
 }
 
 impl Default for SweepUi {
@@ -111,6 +123,10 @@ impl Default for SweepUi {
             tracked: Vec::new(),
             track_start: None,
             source: "50".into(),
+            script_path: "local.sweeps".into(),
+            script: VecDeque::new(),
+            waiting: None,
+            step_name: None,
         }
     }
 }
@@ -154,6 +170,8 @@ impl SweepUi {
                 self.found = sweep::resonances(&self.measured, self.series_resistor());
                 if self.user_stopped {
                     self.refine.clear();
+                    self.script.clear();
+                    self.step_name = None;
                     return None;
                 }
                 let mut config = self.last_config?;
@@ -162,6 +180,23 @@ impl SweepUi {
                     config.points = REFINE_POINTS;
                     config.logarithmic = false;
                     return Some(self.begin(config, true));
+                }
+                if let Some(name) = self.step_name.take() {
+                    // (a sweep without points was not measured: nothing to save)
+                    if !self.measured.is_empty() {
+                        self.kept.push(Kept {
+                            name: name.clone(),
+                            points: self.measured.clone(),
+                            visible: true,
+                        });
+                        // hours of sweeps may follow: do not go on without the file
+                        if let Err(problem) = self.save(Some(&name)) {
+                            self.script.clear();
+                            self.message = Some(problem);
+                            return None;
+                        }
+                    }
+                    return self.next_step();
                 }
                 if !self.track {
                     return None;
@@ -262,6 +297,66 @@ impl SweepUi {
     /// The connection is gone, and a sweep with it.
     pub fn stopped(&mut self) {
         self.running = false;
+        self.script.clear();
+        self.step_name = None;
+        self.waiting = None;
+    }
+
+    /// Takes the next step of the script: a sweep to start, or nothing where the script waits
+    /// for the user or is done.
+    fn next_step(&mut self) -> Option<SweepConfig> {
+        let Some(step) = self.script.pop_front() else {
+            self.message = Some("script done".into());
+            return None;
+        };
+        match step {
+            ScriptStep::Pause(text) => {
+                self.waiting = Some(text);
+                None
+            }
+            ScriptStep::Sweep {
+                name,
+                config,
+                resistor,
+            } => {
+                // the panel says which channel goes where: show what the script uses
+                self.reference = config.reference;
+                self.impedance = resistor.is_some();
+                if let Some(ohms) = resistor {
+                    self.resistor = ohms.to_string();
+                }
+                self.step_name = Some(name);
+                self.last_config = Some(config);
+                self.user_stopped = false;
+                self.found = Resonances::default();
+                Some(self.begin(config, false))
+            }
+        }
+    }
+
+    /// Goes on with the script, at its start or after it waited.
+    fn proceed(&mut self, command_tx: &OptionalSender<OscilloscopeRunCommand>) {
+        self.waiting = None;
+        if let Some(config) = self.next_step() {
+            command_tx.send(OscilloscopeRunSetting::StartSweep(config));
+        }
+    }
+
+    /// Loads the script and starts it, or says what is wrong with it.
+    fn run_script(&mut self, command_tx: &OptionalSender<OscilloscopeRunCommand>) {
+        let steps = std::fs::read_to_string(&self.script_path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| sweep::parse_script(&text));
+        match steps {
+            Ok(steps) => {
+                self.script = steps.into();
+                self.refine.clear();
+                self.tracked.clear();
+                self.track_start = None;
+                self.proceed(command_tx);
+            }
+            Err(problem) => self.message = Some(format!("{}: {problem}", self.script_path)),
+        }
     }
 
     fn series_resistor(&self) -> Option<f64> {
@@ -375,6 +470,9 @@ impl SweepUi {
                     command_tx.send(OscilloscopeRunSetting::StopSweep);
                 }
                 ui.label(format!("{} / {}", self.received, self.total));
+                if let Some(name) = &self.step_name {
+                    ui.label(format!("{name}, {} steps follow", self.script.len()));
+                }
                 if !self.refine.is_empty() {
                     ui.label(format!("+ {} ranges", self.refine.len()));
                 }
@@ -382,6 +480,33 @@ impl SweepUi {
                 self.start(command_tx);
             }
         });
+        ui.horizontal(|ui| {
+            let idle = !self.running && self.waiting.is_none();
+            if ui
+                .add_enabled(idle, egui::Button::new("Run script"))
+                .on_hover_text(
+                    "Run the sweeps listed in this text file one after the other, saving each \
+                     as CSV under its name and keeping its curve. A line \"> text\" in the file stops \
+                     and shows the text until you click Continue. The README has the format.",
+                )
+                .clicked()
+            {
+                self.run_script(command_tx);
+            }
+            ui.add(TextEdit::singleline(&mut self.script_path).desired_width(f32::INFINITY));
+        });
+        if let Some(text) = self.waiting.clone() {
+            ui.label(RichText::new(text).strong());
+            ui.horizontal(|ui| {
+                if ui.button("Continue").clicked() {
+                    self.proceed(command_tx);
+                }
+                if ui.button("Abort script").clicked() {
+                    self.waiting = None;
+                    self.script.clear();
+                }
+            });
+        }
         if let Some(message) = &self.message {
             ui.small(message);
         }
@@ -393,7 +518,7 @@ impl SweepUi {
 
         if !self.measured.is_empty() && !self.running {
             if ui.button("Save CSV").clicked() {
-                self.message = Some(self.save());
+                self.message = Some(self.save(None).unwrap_or_else(|problem| problem));
             }
             ui.horizontal(|ui| {
                 let keep = ui
@@ -595,15 +720,19 @@ impl SweepUi {
         lines
     }
 
-    /// Returns a message for the user.
-    fn save(&self) -> String {
+    /// Writes the sweep to a CSV file, with `name` in the file name if there is one. Returns a
+    /// message for the user either way.
+    fn save(&self, name: Option<&str>) -> Result<String, String> {
         // shortcut: fixed name in the working directory, like the waveform CSV
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let path = std::env::current_dir()
             .unwrap_or_default()
-            .join(format!("owolol-sweep-{secs}.csv"));
+            .join(match name {
+                Some(name) => format!("owolol-sweep-{name}-{secs}.csv"),
+                None => format!("owolol-sweep-{secs}.csv"),
+            });
         if !self.tracked.is_empty() {
             // shortcut: an error with this second file is not reported, the first one's is
             let rows = self
@@ -619,8 +748,8 @@ impl SweepUi {
             );
         }
         match std::fs::write(&path, sweep::csv(&self.measured, self.series_resistor())) {
-            Ok(()) => format!("saved {}", path.display()),
-            Err(e) => format!("could not save {}: {e}", path.display()),
+            Ok(()) => Ok(format!("saved {}", path.display())),
+            Err(e) => Err(format!("could not save {}: {e}", path.display())),
         }
     }
 
@@ -910,5 +1039,35 @@ mod tests {
         ui.user_stopped = true;
         assert_eq!(ui.on_event(SweepEvent::Finished), None);
         assert!(ui.refine.is_empty());
+    }
+
+    #[test]
+    fn a_script_runs_its_sweeps_in_order_and_waits_where_it_says() {
+        let script = "> swap the part\nwide: 1k 100k 50 log\nfine: 200k 400k 11 resistor=3.3k";
+        let mut ui = SweepUi {
+            script: sweep::parse_script(script).unwrap().into(),
+            ..Default::default()
+        };
+        assert_eq!(ui.next_step(), None);
+        assert_eq!(ui.waiting.as_deref(), Some("swap the part"));
+        // what "Continue" does
+        let first = ui.next_step().unwrap();
+        assert!(first.logarithmic && ui.series_resistor().is_none());
+        assert_eq!(ui.step_name.as_deref(), Some("wide"));
+
+        // the next one follows by itself, with its own set-up
+        let second = ui.on_event(SweepEvent::Finished).unwrap();
+        assert_eq!((second.start, second.points), (200e3, 11));
+        assert_eq!(ui.series_resistor(), Some(3300.0));
+        assert_eq!(ui.on_event(SweepEvent::Finished), None);
+        assert_eq!(ui.message.as_deref(), Some("script done"));
+
+        // a stop by the user ends the script
+        ui.script = sweep::parse_script(script).unwrap().into();
+        ui.next_step();
+        ui.next_step().unwrap();
+        ui.user_stopped = true;
+        assert_eq!(ui.on_event(SweepEvent::Finished), None);
+        assert!(ui.script.is_empty() && ui.step_name.is_none());
     }
 }

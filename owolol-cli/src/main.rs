@@ -1,9 +1,10 @@
 use owowon::{
     data::head::Channel,
-    device::{get_signal, Device, Io},
-    export::csv,
+    device::{get_signal, Device, FromUsbDeviceError, Io},
+    export::{csv, seconds_per_sample, volts},
     scaled_number::ScaledNumber,
-    sweep::{Sweep, SweepConfig},
+    scopefun::ScopeFun,
+    sweep::{fit_sine, GeneratorSetting, Sweep, SweepConfig, SweepDevice},
 };
 use std::time::Instant;
 
@@ -17,6 +18,9 @@ Usage:
   owolol-cli sweep START STOP POINTS [OPTION...]
                                  drive a piezo with the generator at POINTS frequencies from START
                                  to STOP and print gain and phase of the response as CSV
+                                 (on a ScopeFun if no Owon is connected)
+  owolol-cli scopefun     check a ScopeFun: load its FPGA, put 1 kHz on its generator and say
+                          what the two channels see (connect the generator to a channel)
 
 Options of sweep (the reference channel is on the generator's signal, the other is the response):
   amplitude=VOLTS   amplitude of the sine (default 1)
@@ -53,36 +57,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => None,
     };
 
+    if let Some((config, resistor)) = sweep_request {
+        return match Device::from_first_vid_pid_match().await {
+            Ok(device) => {
+                let mut io = device.raw_io()?;
+                io.init().await?;
+                sweep(&mut io, config, resistor).await
+            }
+            Err(FromUsbDeviceError::NotFound) => match ScopeFun::open_first() {
+                Ok(mut scope) => sweep(&mut scope, config, resistor).await,
+                Err(owowon::scopefun::Error::NotFound) => {
+                    Err("no oscilloscope found: neither an Owon HDS nor a ScopeFun".into())
+                }
+                Err(e) => Err(e.into()),
+            },
+            Err(e) => Err(e.into()),
+        };
+    }
+    if args == ["scopefun"] {
+        return check_scopefun().await;
+    }
+
     let device = Device::from_first_vid_pid_match().await?;
     let mut io = device.raw_io()?;
     io.init().await?;
 
-    if let Some((config, resistor)) = sweep_request {
-        let mut points = Vec::new();
-        let mut running = Sweep::start(&mut io, config).await?;
-        // put the generator output back even if a measurement fails
-        let outcome = async {
-            while let Some((point, _)) = running.step(&mut io).await? {
-                let (done, total) = running.progress();
-                eprintln!(
-                    "{done}/{total}  {}Hz  {:.2} dB  {:.1}°{}",
-                    ScaledNumber(point.frequency),
-                    point.gain_db(),
-                    point.phase_deg(),
-                    if point.uncertain { "  (uncertain)" } else { "" }
-                );
-                points.push(point);
-            }
-            Ok::<(), owowon::device::RunError>(())
-        }
-        .await;
-        running.finish(&mut io).await?;
-        print!("{}", owowon::sweep::csv(&points, resistor));
-        for line in sweep_summary(&points, resistor) {
-            eprintln!("{line}");
-        }
-        outcome?;
-    } else if args == ["csv"] {
+    if args == ["csv"] {
         // read the settings first: like the GUI, only ask for the channels that are displayed
         let head = get_signal(&mut io, false, false).await?.header;
         let shown = |ch: usize| head.channels[ch].display.into();
@@ -113,6 +113,95 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    Ok(())
+}
+
+/// Runs a sweep and prints it: the CSV to standard output, progress and summary to the terminal.
+async fn sweep<D: SweepDevice>(
+    device: &mut D,
+    config: SweepConfig,
+    resistor: Option<f64>,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    D::Error: std::error::Error + 'static,
+{
+    let mut points = Vec::new();
+    let mut running = Sweep::start(device, config).await?;
+    // put the generator output back even if a measurement fails
+    let outcome = async {
+        while let Some((point, _)) = running.step(device).await? {
+            let (done, total) = running.progress();
+            eprintln!(
+                "{done}/{total}  {}Hz  {:.2} dB  {:.1}°{}",
+                ScaledNumber(point.frequency),
+                point.gain_db(),
+                point.phase_deg(),
+                if point.uncertain { "  (uncertain)" } else { "" }
+            );
+            points.push(point);
+        }
+        Ok::<(), D::Error>(())
+    }
+    .await;
+    running.finish(device).await?;
+    print!("{}", owowon::sweep::csv(&points, resistor));
+    for line in sweep_summary(&points, resistor) {
+        eprintln!("{line}");
+    }
+    Ok(outcome?)
+}
+
+/// A first look at a ScopeFun: whether it opens, takes its FPGA and sends frames, and whether
+/// the time and voltage scales are what this program takes them to be.
+async fn check_scopefun() -> Result<(), Box<dyn std::error::Error>> {
+    const FREQUENCY: f64 = 1e3;
+    const AMPLITUDE: f64 = 2.0;
+
+    let mut scope = ScopeFun::open_first()?;
+    println!("Opened, the FPGA is loaded.");
+    scope
+        .generator(GeneratorSetting::Sine {
+            amplitude: AMPLITUDE,
+        })
+        .await?;
+    scope
+        .generator(GeneratorSetting::Frequency(FREQUENCY))
+        .await?;
+    scope.generator(GeneratorSetting::Output(true)).await?;
+    println!(
+        "Generator: a sine of {FREQUENCY} Hz, {AMPLITUDE} V from peak to peak. At 1 V and 1 ms \
+         per division:"
+    );
+    // the first frames are from before the generator was on
+    scope.wait(std::time::Duration::from_millis(500)).await;
+    scope.acquire()?;
+    let signal = scope.acquire()?;
+    scope.generator(GeneratorSetting::Output(false)).await?;
+    scope.acquire()?;
+
+    for (channel, data) in [
+        (Channel::Ch1, &signal.ch0_data),
+        (Channel::Ch2, &signal.ch1_data),
+    ] {
+        let Some(data) = data else {
+            println!("{channel}: no frame came (nothing triggered)");
+            continue;
+        };
+        let volts = volts(data, signal.header.channel(channel));
+        let lowest = volts.iter().copied().fold(f64::INFINITY, f64::min);
+        let highest = volts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let fit = fit_sine(&volts, seconds_per_sample(&signal.header), FREQUENCY);
+        println!(
+            "{channel}: {lowest:.3} V to {highest:.3} V, of which a sine of {FREQUENCY} Hz: \
+             {:.3} V from peak to peak",
+            2.0 * fit.amplitude
+        );
+    }
+    println!(
+        "On the channel the generator is connected to, both figures should be close to \
+         {AMPLITUDE} V. A much smaller sine than the range from lowest to highest means the \
+         frequency or the sample rate is not what this program thinks."
+    );
     Ok(())
 }
 
@@ -188,54 +277,8 @@ fn sweep_summary(points: &[owowon::sweep::SweepPoint], resistor: Option<f64>) ->
 
 /// The settings of `sweep START STOP POINTS [OPTION...]`, and the series resistor if one was given.
 fn sweep_settings(args: &[String]) -> Result<(SweepConfig, Option<f64>), String> {
-    // "30k", "30kHz", "1.5"
-    let number = |text: &str, what: &str| {
-        text.trim_end_matches(|c: char| c.is_alphabetic() && !"pnumkKMG".contains(c))
-            .trim_end_matches("H") // of "Hz", where the z is already gone
-            .parse::<ScaledNumber>()
-            .map(|n| n.0)
-            .map_err(|_| format!("{what} \"{text}\" is not a number\n\n{USAGE}"))
-    };
-    let [start, stop, points, options @ ..] = args else {
-        return Err(format!("sweep needs START STOP POINTS\n\n{USAGE}"));
-    };
-    let mut config = SweepConfig {
-        start: number(start, "START")?,
-        stop: number(stop, "STOP")?,
-        points: points
-            .parse()
-            .map_err(|_| format!("POINTS \"{points}\" is not a whole number\n\n{USAGE}"))?,
-        logarithmic: false,
-        amplitude: 1.0,
-        settle: std::time::Duration::from_millis(100),
-        reference: Channel::Ch1,
-    };
-    let mut resistor = None;
-    for option in options {
-        match option.split_once('=') {
-            None if option == "log" => config.logarithmic = true,
-            Some(("amplitude", value)) => config.amplitude = number(value, "amplitude")?,
-            Some(("settle", value)) => {
-                let seconds = number(value, "settle")?;
-                if !(0.0..=60.0).contains(&seconds) {
-                    return Err("settle must be between 0 and 60 seconds".into());
-                }
-                config.settle = std::time::Duration::from_secs_f64(seconds);
-            }
-            Some(("reference", "ch1" | "CH1")) => config.reference = Channel::Ch1,
-            Some(("reference", "ch2" | "CH2")) => config.reference = Channel::Ch2,
-            Some(("resistor", value)) => {
-                let ohms = number(value, "resistor")?;
-                if ohms <= 0.0 {
-                    return Err("resistor must be above 0 ohms".into());
-                }
-                resistor = Some(ohms);
-            }
-            _ => return Err(format!("unknown option \"{option}\"\n\n{USAGE}")),
-        }
-    }
-    config.frequencies()?;
-    Ok((config, resistor))
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    owowon::sweep::parse_settings(&args).map_err(|problem| format!("{problem}\n\n{USAGE}"))
 }
 
 #[cfg(test)]

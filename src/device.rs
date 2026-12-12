@@ -92,7 +92,7 @@ fn bound_driver(_: &DeviceInfo) -> Option<String> {
 }
 
 /// Bus + port path (like sysfs, e.g. `1-2.3`): stays the same across replugs into the same port.
-fn device_id(info: &DeviceInfo) -> String {
+pub(crate) fn device_id(info: &DeviceInfo) -> String {
     let ports: Vec<String> = info.port_chain().iter().map(u8::to_string).collect();
     format!("{}-{}", info.bus_id(), ports.join("."))
 }
@@ -1171,6 +1171,10 @@ pub enum RunError {
     #[snafu(context(false))]
     Other {
         source: IoError,
+    },
+    #[snafu(context(false))]
+    ScopeFun {
+        source: crate::scopefun::Error,
     },
 }
 

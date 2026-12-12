@@ -5,3 +5,5 @@
 # - ID_MM_DEVICE_IGNORE: Linux gives the device a serial port (/dev/ttyUSBx), which ModemManager
 #   takes for a modem; its AT commands confuse the oscilloscope until it drops off the bus
 SUBSYSTEM=="usb", ATTR{idVendor}=="5345", ATTR{idProduct}=="1234", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+# ScopeFun
+SUBSYSTEM=="usb", ATTR{idVendor}=="1d50", ATTR{idProduct}=="6104", TAG+="uaccess"

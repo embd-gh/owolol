@@ -91,7 +91,9 @@ const SECTIONS: [(&str, &str); 8] = [
          generator, the other across the piezo. Shows the impedance, the equivalent circuit \
          and matching parts.\n\
          The resonances are listed with frequency, Q and size. \"Q ?\" means the steps are too \
-         coarse: use zoom. \"Keep as\" holds a curve to compare later sweeps with.",
+         coarse: use zoom. \"Keep as\" holds a curve to compare later sweeps with.\n\
+         \"Run script\" runs the sweeps listed in a text file one after the other, saves each \
+         under its name and stops where the file says to wait for you.",
     ),
     (
         "Piezo: pulse test",
